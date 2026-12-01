@@ -7,10 +7,14 @@ build_truetype_backend := yes
 # lean_tensor_rt := /home/zhouwenguang/lean/TensorRT-8.6.1.6
 # lean_cudnn     := /home/zhouwenguang/lean/cudnn-8.5.0.96
 # lean_cuda      := /usr/local/cuda-11.4
-lean_tensor_rt := /home/zhouwenguang/lean/TensorRT-10.16.1
-lean_cudnn     := /home/zhouwenguang/lean/cudnn-9.18.0
-lean_cuda      := /usr/local/cuda-12.8
-lean_opencv    := /home/zhouwenguang/lean/opencv-4.6.0
+# lean_tensor_rt := /home/zhouwenguang/lean/TensorRT-10.16.1
+# lean_cudnn     := /home/zhouwenguang/lean/cudnn-9.18.0
+# lean_cuda      := /usr/local/cuda-12.8
+# lean_opencv    := /home/zhouwenguang/lean/opencv-4.6.0
+lean_tensor_rt := /home/zhouwenguang/lean/TensorRT-8.6.1.6
+lean_cudnn     := /home/zhouwenguang/lean/cudnn-linux-x86_64-8.6.0.163_cuda11-archive
+lean_cuda      := /usr/local/cuda-11.8
+lean_opencv    := /home/zhouwenguang/lean/opencv-4.10.0
 
 # 如果是其他显卡，请修改-gencode=arch=compute_75,code=sm_75为对应显卡的能力
 # 显卡对应的号码参考这里：https://developer.nvidia.com/zh-cn/cuda-gpus#compute
@@ -133,6 +137,9 @@ rtdetr : workspace/pro
 
 rfdetr : workspace/pro
 	@cd workspace && ./pro rfdetr
+
+dfine : workspace/pro
+	@cd workspace && ./pro dfine
 
 rtmo : workspace/pro
 	@cd workspace && ./pro rtmo

@@ -23,7 +23,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```shell
 cd workspace && ./pro <task_name>
-# e.g.: ./pro yolo, ./pro yolo_pose, ./pro bytetrack, ./pro rtmo, ./pro ppocr, ./pro yolo_depth
+# e.g.: ./pro yolo, ./pro yolo_pose, ./pro bytetrack, ./pro rtmo, ./pro ppocr, ./pro yolo_depth, ./pro dfine
 ```
 
 All available tasks are listed in `src/main.cpp` dispatch. The Makefile provides convenience targets: `make yolo`, `make yolo_pose`, `make depth_anything`, `make yolo_depth`, etc.
@@ -32,7 +32,7 @@ All available tasks are listed in `src/main.cpp` dispatch. The Makefile provides
 
 For models requiring `trtexec` (RT-DETR, RTMO, lane detection, Depth-Anything, YOLOv10, YOLO26 detection variants), use shell scripts in `workspace/` (e.g., `build.sh`, `lane_build.sh`, `depth_anything_build.sh`, `ocr_build.sh`).
 
-YOLO26-Sem and YOLO26-Depth are exceptions: their entry points auto-build the engine from the ONNX on first run via `TRT::compile`, so no `trtexec` script is needed. Run these through the Makefile targets: the Makefile exports `LD_LIBRARY_PATH`, which TensorRT needs so its builder can `dlopen` `libnvinfer_builder_resource_smXX.so`. When running `./pro` directly, export `<lean_tensor_rt>/lib` first.
+YOLO26-Sem, YOLO26-Depth, and D-FINE are exceptions: their entry points auto-build the engine from the ONNX on first run via `TRT::compile`, so no `trtexec` script is needed. Run these through the Makefile targets: the Makefile exports `LD_LIBRARY_PATH`, which TensorRT needs so its builder can `dlopen` `libnvinfer_builder_resource_smXX.so`. When running `./pro` directly, export `<lean_tensor_rt>/lib` first.
 
 ## Architecture
 

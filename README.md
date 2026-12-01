@@ -145,7 +145,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 | 类别 | 已支持模型 |
 | :--- | :--- |
-| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · RT-DETR · RF-DETR |
+| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · RT-DETR · RF-DETR · D-FINE |
 | 分类 | YOLOv8-Cls · YOLO11-Cls · YOLO26-Cls |
 | 分割 | YOLOv8-Seg · YOLO11-Seg · YOLO26-Seg · YOLO26-Sem |
 | 姿态 | YOLOv8-Pose · YOLO11-Pose · YOLO26-Pose · RTMO |
@@ -1990,7 +1990,7 @@ make yolo_depth -j64
 <a id="docs-detr" name="docs-detr"></a>
 
 <details>
-<summary><b>DETR 系列</b> · RT-DETR / RF-DETR</summary>
+<summary><b>DETR 系列</b> · RT-DETR / RF-DETR / D-FINE</summary>
 
 <details>
 <summary>RT-DETR支持</summary>
@@ -2293,6 +2293,302 @@ bash build.sh
 ```shell
 make rfdetr -j64
 ```
+
+</details>
+
+<details>
+<summary>D-FINE支持</summary>
+
+1. 前置条件
+
+- **TensorRT >= 8.6**：导出使用 opset 17 的原生 `LayerNormalization`，TRT 8.6+ 才能解析。
+- Python 3.11、PyTorch >= 2.0.1（本项目验证版本 2.2.2）、`onnx`、`onnxsim`。
+- 以下流程在 **D-FINE-S（Objects365+COCO，640×640）** 上验证。
+
+2. 下载 D-FINE 与权重
+
+```shell
+git clone https://github.com/Peterande/D-FINE.git
+cd D-FINE
+wget https://github.com/Peterande/storage/releases/download/dfinev1.0/dfine_s_obj2coco.pth
+```
+
+3. 安装环境
+
+```shell
+conda create -n dfine python=3.11.9 -y
+conda activate dfine
+pip install -r requirements.txt
+pip install onnx onnxsim
+```
+
+> `requirements.txt` 已包含 `faster-coco-eval`、`calflops`、`loguru` 等依赖；若已有环境缺包，按该文件补齐即可。
+
+4. 修改导出脚本 `tools/deployment/export_onnx.py`
+
+把 `Model` 与 `torch.onnx.export` 部分改成 **单输入 + 合并输出**，并将 `opset_version` 设为 17：
+
+```python
+    class Model(nn.Module):
+        def __init__(
+            self,
+        ) -> None:
+            super().__init__()
+            self.model = cfg.model.deploy()
+            self.postprocessor = cfg.postprocessor.deploy()
+
+        def forward(self, images):
+            # [1, 2] 常量 + 广播：images 只连接 backbone 的第一个 Conv，
+            # 避免导出 Shape/Gather/ConstantOfShape 常量生成链
+            orig_target_sizes = torch.tensor(
+                [[640.0, 640.0]], dtype=torch.float32, device=images.device
+            )
+
+            outputs = self.model(images)
+            labels, boxes, scores = self.postprocessor(outputs, orig_target_sizes)
+
+            # ultralytics-style 合并输出: [N, 300, 6]
+            # columns: x1, y1, x2, y2, score, class
+            return torch.cat(
+                [boxes, scores.unsqueeze(-1), labels.to(boxes.dtype).unsqueeze(-1)],
+                dim=-1,
+            )
+
+    model = Model()
+
+    data = torch.rand(32, 3, 640, 640)
+    _ = model(data)
+
+    dynamic_axes = {"images": {0: "N"}, "output": {0: "N"}}
+    output_file = args.resume.replace(".pth", ".onnx") if args.resume else "model.onnx"
+
+    torch.onnx.export(
+        model,
+        (data,),
+        output_file,
+        input_names=["images"],
+        output_names=["output"],
+        dynamic_axes=dynamic_axes,
+        opset_version=17,
+        verbose=False,
+        do_constant_folding=True,
+    )
+```
+
+同时把 `--simplify` 中的 `input_shapes` 改为只包含 `images`：
+
+```python
+        input_shapes = {"images": data.shape} if dynamic else None
+```
+
+> 改动文件：导出端仅修改 `tools/deployment/export_onnx.py`；推理验证脚本 `infer.py` 为本地文件（完整代码见第 6 节，可自行保存）；`tools/inference/onnx_inf.py` 未改动。
+
+5. 导出 ONNX
+
+```shell
+export model=s
+python tools/deployment/export_onnx.py --check \
+  -c configs/dfine/dfine_hgnetv2_${model}_coco.yml \
+  -r dfine_s_obj2coco.pth
+```
+
+> 权重官方对应配置为 `configs/dfine/objects365/dfine_hgnetv2_s_obj2coco.yml`；上面沿用已验证命令使用 `dfine_hgnetv2_s_coco.yml`，两者模型结构一致（仅数据集/训练超参不同），不影响导出。
+
+输出 `dfine_s_obj2coco.onnx`：
+
+| 名称 | 类型 | 形状 | 说明 |
+|---|---|---|---|
+| `images` | float32 | `[N, 3, 640, 640]` | RGB、`/255`、拉伸 resize；无 letterbox、无 mean/std |
+| `output` | float32 | `[N, 300, 6]` | `x1, y1, x2, y2, score, class` |
+
+- 坐标为 640×640 输入图坐标系，按 score 降序；
+- 无 NMS、无图内阈值过滤；
+- opset 17，890 个节点，12 个 `LayerNormalization`。
+
+6. Python 推理验证
+
+完整脚本如下（仅依赖 `opencv-python`、`numpy`、`onnxruntime`）：
+
+```shell
+python infer.py --onnx dfine_s_obj2coco.onnx --input car.jpg --conf 0.25
+```
+
+```python
+"""
+D-FINE ONNX 推理最小示例（仅供梳理前后处理，可直接对照 C++ 实现）.
+
+模型 I/O:
+    images : float32 [1, 3, 640, 640]  RGB /255, 拉伸 resize 到 640x640
+    output : float32 [1, 300, 6]       每行 x1, y1, x2, y2, score, class
+                                       坐标为 640x640 图像素坐标, 按 score 降序
+
+预处理 (步骤与官方 val_dataloader 一致, resize 使用 OpenCV):
+    1. cv2.imread 读入 BGR
+    2. cv2.resize 拉伸到 640x640 (无 letterbox / 无 padding)
+    3. BGR -> RGB, float32 /255, HWC -> CHW, 增加 batch 维
+    注意: 没有 mean-std 归一化。resize 用 OpenCV INTER_LINEAR,
+         与官方 PIL BILINEAR 存在像素级差异 (下采样核不同), 便于 C++ 对齐。
+
+后处理:
+    1. 按 score 过滤 (D-FINE 已按分数排序, 无 NMS)
+    2. 框从 640 坐标系按 (W/640, H/640) 缩放到原图
+    3. 裁剪到图像边界
+"""
+
+import argparse
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+COCO_NAMES = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
+    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
+    "toothbrush",
+]
+
+
+def preprocess(image, size=640):
+    """BGR image -> float32 [1, 3, size, size]，拉伸 resize.
+
+    步骤与官方 val_dataloader 一致；resize 使用 OpenCV INTER_LINEAR，
+    与官方 PIL BILINEAR 存在像素级差异（下采样核不同），便于 C++ 对齐。
+    """
+    resized = cv2.resize(image, (size, size), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    chw = rgb.transpose(2, 0, 1)[None]  # HWC -> CHW, add batch
+    return chw
+
+
+def postprocess(pred, image_shape, conf_thres=0.25):
+    """[1, 300, 6] -> [N, 6]，框从 640 坐标系映射回原图."""
+    height, width = image_shape[:2]
+    scale_x, scale_y = width / 640.0, height / 640.0
+
+    results = []
+    for x1, y1, x2, y2, score, label in pred[0]:
+        if score < conf_thres:
+            continue
+        x1 = float(np.clip(x1 * scale_x, 0, width))
+        x2 = float(np.clip(x2 * scale_x, 0, width))
+        y1 = float(np.clip(y1 * scale_y, 0, height))
+        y2 = float(np.clip(y2 * scale_y, 0, height))
+        results.append([x1, y1, x2, y2, float(score), int(label)])
+
+    return np.array(results, dtype=np.float32).reshape(-1, 6)
+
+
+def hsv2bgr(h, s, v):
+    h_i = int(h * 6)
+    f = h * 6 - h_i
+    p = v * (1 - s)
+    q = v * (1 - f * s)
+    t = v * (1 - (1 - f) * s)
+
+    r, g, b = 0, 0, 0
+    if h_i == 0:
+        r, g, b = v, t, p
+    elif h_i == 1:
+        r, g, b = q, v, p
+    elif h_i == 2:
+        r, g, b = p, v, t
+    elif h_i == 3:
+        r, g, b = p, q, v
+    elif h_i == 4:
+        r, g, b = t, p, v
+    elif h_i == 5:
+        r, g, b = v, p, q
+
+    return int(b * 255), int(g * 255), int(r * 255)
+
+
+def random_color(label):
+    h_plane = (((label << 2) ^ 0x937151) % 100) / 100.0
+    s_plane = (((label << 3) ^ 0x315793) % 100) / 100.0
+    return hsv2bgr(h_plane, s_plane, 1)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--onnx", type=str, default="dfine_s_obj2coco.onnx")
+    parser.add_argument("--input", type=str, default="car.jpg")
+    parser.add_argument("--conf", type=float, default=0.25)
+    parser.add_argument("--output", type=str, default="infer.jpg")
+    args = parser.parse_args()
+
+    image = cv2.imread(args.input)
+    assert image is not None, f"cannot read {args.input}"
+
+    session = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
+    pred = session.run(None, {"images": preprocess(image)})[0]
+
+    boxes = postprocess(pred, image.shape, args.conf)
+
+    for obj in boxes:
+        left, top, right, bottom = int(obj[0]), int(obj[1]), int(obj[2]), int(obj[3])
+        confidence, label = float(obj[4]), int(obj[5])
+        color = random_color(label)
+
+        cv2.rectangle(image, (left, top), (right, bottom), color, 2, cv2.LINE_AA)
+
+        caption = f"{COCO_NAMES[label]} {confidence:.2f}"
+        w, _ = cv2.getTextSize(caption, 0, 1, 2)[0]
+        cv2.rectangle(image, (left - 3, top - 33), (left + w + 10, top), color, -1)
+        cv2.putText(image, caption, (left, top - 5), 0, 1, (0, 0, 0), 2, 16)
+
+    cv2.imwrite(args.output, image)
+    print(f"{len(boxes)} detections saved to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+> 预处理：`cv2.imread` → 拉伸 resize 640×640 → RGB → `/255` → CHW → batch；无 letterbox、无 mean/std。
+>
+> 后处理：按 score 过滤 → `x *= W/640`、`y *= H/640` → 裁剪到图像边界；D-FINE 无 NMS。
+>
+> `np.clip` 用于把 DETR 回归框约束到图像范围（框可能越界；ultralytics 的 `scale_boxes` 内部也做同样裁剪）。`float()` 只是把 numpy 标量转为 Python float，非必需。
+>
+> 官方 PyTorch 验证流程使用 PIL 的 BILINEAR resize；这里使用 `cv2.resize` 便于与 C++ OpenCV 对齐，两者像素级略有差异（`car.jpg` 最大差 0.302），不影响主要检测。若需完全对齐官方精度，可改用 `PIL.Image.resize((640, 640), Image.BILINEAR)`。
+
+7. engine 生成
+
+```shell
+cp dfine_s_obj2coco.onnx tensorRT_Pro-Vision/workspace
+cd tensorRT_Pro-Vision/workspace
+# 在 build.sh 中追加（动态 batch；TRT >= 8.6）
+${TRTEXEC} --onnx=dfine_s_obj2coco.onnx \
+  --minShapes=images:1x3x640x640 \
+  --optShapes=images:1x3x640x640 \
+  --maxShapes=images:16x3x640x640 \
+  --saveEngine=dfine_s_obj2coco.FP32.trtmodel
+```
+
+- FP16 可选：追加 `--fp16`；若置信度异常改用 FP32。
+- 引擎输出 `output: [1, 300, 6]`，无需 NMS。
+
+8. 执行
+
+```shell
+make dfine -j64
+```
+
+首次运行会自动由 `dfine_s_obj2coco.onnx` 构建 `workspace/dfine_s_obj2coco.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/dfine_s_obj2coco_D-FINE_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_dfine.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。
+
+**实现说明**：C++ 推理任务位于 `src/application/app_dfine`：
+- 预处理同 `app_rtdetr`：拉伸 resize 640×640、RGB、`/255`，无 letterbox、无 mean/std；
+- 后处理参照 YOLOv10 的 NMS-free decode kernel：`output` 为 `[N, 300, 6]`，按 score 过滤后直接读框，无 NMS；
+- 框映射：kernel 内 `x *= W/640`、`y *= H/640` 并裁剪到原图边界。
 
 </details>
 
