@@ -114,6 +114,9 @@ objs/%.cu.mk : src/%.cu
 yolo : workspace/pro
 	@cd workspace && ./pro yolo
 
+yolo_gpuptr : workspace/pro
+	@cd workspace && ./pro yolo_gpuptr
+
 yolo_pose : workspace/pro
 	@cd workspace && ./pro yolo_pose
 

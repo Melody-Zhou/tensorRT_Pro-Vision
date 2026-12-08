@@ -1,4 +1,5 @@
 #include "yolo.hpp"
+#include "yolo_decode.hpp"
 #include <atomic>
 #include <mutex>
 #include <queue>
@@ -31,16 +32,6 @@ namespace Yolo{
         default: return "Unknow";
         }
     }
-
-    void decode_kernel_invoker(
-        float* predict, int num_bboxes, int num_classes, float confidence_threshold, 
-        float* invert_affine_matrix, float* parray,
-        int max_objects, cudaStream_t stream, Type type
-    );
-
-    void nms_kernel_invoker(
-        float* parray, float nms_threshold, int max_objects, cudaStream_t stream
-    );
 
     struct AffineMatrix{
         float i2d[6];       // image to dst(network), 2x3 matrix

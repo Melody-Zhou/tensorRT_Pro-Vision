@@ -158,7 +158,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 **任务文档**：按模型系列分组，点击系列标题展开；每个模型仍可单独折叠。
 
-[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [NanoDet](#docs-nanodet) · [DETR](#docs-detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
+[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [GPU 指针输入](#docs-yolo-gpuptr) · [NanoDet](#docs-nanodet) · [DETR](#docs-detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
 
 <a id="docs-yolo-classic" name="docs-yolo-classic"></a>
 
@@ -1984,6 +1984,41 @@ make yolo_depth -j64
 注意：YOLO26-Depth 的预处理是直接拉伸到 768x768（`scale_fill=True`），**不是 letterbox**，也没有 114 灰边填充；归一化仅为 `/255`。ONNX 输出已经是米制深度，C++ 端只需做 `align_corners=True` 的 bilinear 缩放到原图分辨率。
 
 </details>
+
+</details>
+
+<a id="docs-yolo-gpuptr" name="docs-yolo-gpuptr"></a>
+
+<details>
+<summary><b>工程能力</b> · YOLO GPU 指针输入（yolo_gpuptr）</summary>
+
+复用 YOLO 系列模型与 decode/NMS kernel，输入可直接使用 GPU 显存指针，省去 CPU↔GPU 拷贝，适合硬件解码器、相机 SDK 或上游 CUDA 管线。
+
+**支持的输入（`YoloGPUPtr::Image`）**
+
+| 类型 | 说明 |
+|---|---|
+| `CVMat` | 普通 CPU 图像（与原有 API 一致） |
+| `GPUBGR` | GPU 上的 BGR 指针，支持 `linesize` 行对齐 |
+| `GPUYUVNV12` | GPU 上的 NV12，GPU 内转 BGR，支持 `linesize` 行对齐 |
+
+- 传入生产帧的 `cudaStream` 可与上游管线共用；`engine->stream()` 返回引擎流，便于串联/同步；
+- 输入与引擎不在同一张卡时自动 `cudaMemcpyPeerAsync`；
+- 输出仍为 host 侧 `BoxArray`（输入侧零拷贝）。
+
+```cpp
+auto engine = YoloGPUPtr::create_infer("yolo26s.FP32.trtmodel", YoloGPUPtr::Type::YOLO26, 0);
+auto boxes = engine->commit(YoloGPUPtr::Image(
+    device_bgr_ptr, width, height, linesize, device_id, stream,
+    YoloGPUPtr::ImageType::GPUBGR
+)).get();
+```
+
+运行（首次自动构建引擎，入口会对比 CPU / GPUBGR / NV12 三种输入的检测结果）：
+
+```shell
+make yolo_gpuptr -j64
+```
 
 </details>
 
