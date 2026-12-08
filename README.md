@@ -113,6 +113,7 @@ cmake .. && make -j$(nproc)
 
 ## What's New
 
+- **2026/12**：新增 D-FINE、NanoDet 检测；YOLO GPU 指针输入（`yolo_gpuptr`）；并发/多线程示例（`yolo_multi_thread`）；补充 D-FINE 在 TensorRT 10.x 下的 gather-bilinear 导出说明。
 - **2026/10**：新增 **YOLO26-Depth** 单目米制深度估计，支持动态 batch、`align_corners` 后处理与 Spectral/metric 可视化。
 - **2026/6/26**：TensorRT 10.x 全面支持；移除 vendored ONNX parser 与 protobuf 依赖；修复 `getMaxBatchSize()` 警告；仓库更名为 **tensorRT_Pro-Vision**。
 
@@ -2028,7 +2029,7 @@ make yolo_gpuptr -j64
 <details>
 <summary><b>工程能力</b> · 并发与多线程（yolo_multi_thread）</summary>
 
-可运行示例：`src/application/app_yolo_multi_thread.cpp`，同一次运行中对比三种方式（首次会自动构建 `yolo26s.FP32.trtmodel`）：
+可运行示例：`src/application/app_yolo_multi_thread.cpp`，同一次运行中对比三种方式（需先在 `workspace/` 准备 `yolo26s.onnx`；首次会自动构建 `yolo26s.FP32.trtmodel`，导出步骤见 [YOLO26](#docs-yolo26)）：
 
 - **单实例 + 批处理**：`engine->commits(images)`，内部 worker/tensor 池让预处理与推理重叠，实现最简单、显存最省（推荐默认起点）；吞吐收益随模型/引擎 profile 变化，以示例实测为准；
 - **单实例 + 多线程提交**：多个线程共享一个 `Infer`，`commit()` 线程安全，但预处理在调用线程执行，排队会拉高单请求延迟；
@@ -2885,6 +2886,170 @@ pip install onnx onnxsim
 
 > 改动文件：导出端仅修改 `tools/deployment/export_onnx.py`；推理验证脚本 `infer.py` 为本地文件（完整代码见第 6 节，可自行保存）；`tools/inference/onnx_inf.py` 未改动。
 
+**4.1 TensorRT 10.x 精度异常与 gather-bilinear 导出**
+
+TensorRT 10.x + strongly-typed（构建标志，不等同于 FP16）直接推理上面导出的原始 ONNX（含 `GridSample`）时，D-FINE-S 的 COCO AP 会从 0.5073 降到 0.4722（约 −3.5 AP）；改用 gather-bilinear 导出（不含 `GridSample`）后恢复到 0.5051。TRT 8.6.x + FP32 不受影响，保持默认导出即可；FP16 部署建议先跑一次 COCO 验证。
+
+导出时加 `--gather-deform`（默认关闭）：
+
+```shell
+python tools/deployment/export_onnx.py --check --gather-deform \
+  -c configs/dfine/dfine_hgnetv2_${model}_coco.yml \
+  -r dfine_s_obj2coco.pth
+```
+
+<details>
+<summary>gather-bilinear 实现代码（点击展开）</summary>
+
+在 `tools/deployment/export_onnx.py` 顶部补充（只在 `torch.onnx.is_in_onnx_export()` 分支生效，PyTorch 推理不变）：
+
+```python
+import numpy as np
+import torch.nn.functional as F
+
+_ORIGINAL_GRID_SAMPLE = F.grid_sample
+
+
+def _grid_sample_bilinear_manual(value, grid):
+    """Bilinear grid sample using GatherElements/Mul/Add.
+
+    Equivalent to F.grid_sample(..., mode="bilinear", padding_mode="zeros",
+    align_corners=False), but avoids ONNX GridSample, which can lose
+    accuracy under TensorRT 10.x strongly-typed builds.
+    """
+    assert grid.dim() == 4, f"expected 4D grid, got {grid.dim()}D"
+    n, c, h, w = value.shape
+    hout, wout = grid.shape[1], grid.shape[2]
+
+    # align_corners=False: [-1, 1] -> pixel coordinates
+    x = ((grid[..., 0] + 1.0) * w - 1.0) * 0.5
+    y = ((grid[..., 1] + 1.0) * h - 1.0) * 0.5
+
+    x0 = torch.floor(x)
+    y0 = torch.floor(y)
+    x1 = x0 + 1.0
+    y1 = y0 + 1.0
+
+    wx1 = x - x0
+    wx0 = 1.0 - wx1
+    wy1 = y - y0
+    wy0 = 1.0 - wy1
+
+    # padding_mode="zeros": out-of-bound corners contribute zero
+    x0m = ((x0 >= 0) & (x0 <= w - 1)).to(value.dtype).unsqueeze(1)
+    x1m = ((x1 >= 0) & (x1 <= w - 1)).to(value.dtype).unsqueeze(1)
+    y0m = ((y0 >= 0) & (y0 <= h - 1)).to(value.dtype).unsqueeze(1)
+    y1m = ((y1 >= 0) & (y1 <= h - 1)).to(value.dtype).unsqueeze(1)
+
+    x0i = x0.to(torch.long).clamp(0, w - 1)
+    x1i = x1.to(torch.long).clamp(0, w - 1)
+    y0i = y0.to(torch.long).clamp(0, h - 1)
+    y1i = y1.to(torch.long).clamp(0, h - 1)
+
+    value_flat = value.flatten(2)  # [N, C, H*W]
+
+    def gather(yi, xi):
+        idx = (yi * w + xi).reshape(n, 1, -1).expand(-1, c, -1)
+        out = torch.gather(value_flat, 2, idx)
+        return out.reshape(n, c, hout, wout)
+
+    v00 = gather(y0i, x0i) * (x0m * y0m)
+    v01 = gather(y0i, x1i) * (x1m * y0m)
+    v10 = gather(y1i, x0i) * (x0m * y1m)
+    v11 = gather(y1i, x1i) * (x1m * y1m)
+
+    return (
+        v00 * (wx0 * wy0).unsqueeze(1)
+        + v01 * (wx1 * wy0).unsqueeze(1)
+        + v10 * (wx0 * wy1).unsqueeze(1)
+        + v11 * (wx1 * wy1).unsqueeze(1)
+    )
+
+
+def _onnx_grid_sample(
+    value, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+):
+    """Export-only GridSample replacement; eager inference keeps F.grid_sample."""
+    if not torch.onnx.is_in_onnx_export():
+        return _ORIGINAL_GRID_SAMPLE(
+            value,
+            grid,
+            mode=mode,
+            padding_mode=padding_mode,
+            align_corners=align_corners,
+        )
+
+    assert mode == "bilinear", mode
+    assert padding_mode == "zeros", padding_mode
+    assert align_corners is False, align_corners
+    return _grid_sample_bilinear_manual(value, grid)
+
+
+def _sanitize_inf_initializers(onnx_file, fill=1e4):
+    """Replace inf values in float initializers with a finite sentinel."""
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(onnx_file)
+    changed = []
+    for init in model.graph.initializer:
+        if init.data_type != onnx.TensorProto.FLOAT:
+            continue
+        arr = numpy_helper.to_array(init)
+        if np.isinf(arr).any():
+            arr = np.nan_to_num(
+                arr, nan=0.0, posinf=fill, neginf=-fill
+            ).astype(np.float32)
+            init.CopyFrom(numpy_helper.from_array(arr, init.name))
+            changed.append(init.name)
+
+    if changed:
+        onnx.save(model, onnx_file)
+    return changed
+```
+
+**（1）增加导出开关**：在 `argparse` 中加：
+
+```python
+    parser.add_argument(
+        "--gather-deform",
+        action="store_true",
+        default=False,
+        help="Export deformable attention with gather-bilinear (no GridSample). "
+        "Use for TensorRT 10.x strongly-typed/FP16 deployments or if TensorRT GridSample causes AP drift.",
+    )
+```
+
+**（2）把 `torch.onnx.export(...)` 改成**：
+
+```python
+    if args.gather_deform:
+        F.grid_sample = _onnx_grid_sample
+    try:
+        torch.onnx.export(
+            model,
+            (data,),
+            output_file,
+            input_names=["images"],
+            output_names=["output"],
+            dynamic_axes=dynamic_axes,
+            opset_version=17,
+            verbose=False,
+            do_constant_folding=True,
+        )
+    finally:
+        if args.gather_deform:
+            F.grid_sample = _ORIGINAL_GRID_SAMPLE
+
+    if args.gather_deform:
+        replaced = _sanitize_inf_initializers(output_file, fill=1e4)
+        if replaced:
+            print(f"Replaced inf initializers: {replaced}")
+```
+</details>
+
+导出后检查：默认模式有 9 个 `GridSample`；`--gather-deform` 模式 `GridSample` 为 0；两种模式输出接口均为 `images [N,3,640,640]` → `output [N,300,6]`。
+
 5. 导出 ONNX
 
 ```shell
@@ -2893,6 +3058,8 @@ python tools/deployment/export_onnx.py --check \
   -c configs/dfine/dfine_hgnetv2_${model}_coco.yml \
   -r dfine_s_obj2coco.pth
 ```
+
+TensorRT 10.x + strongly-typed 出现精度异常时，使用 `--gather-deform` 重新导出（见 4.1；FP16 部署请先验证）。
 
 > 权重官方对应配置为 `configs/dfine/objects365/dfine_hgnetv2_s_obj2coco.yml`；上面沿用已验证命令使用 `dfine_hgnetv2_s_coco.yml`，两者模型结构一致（仅数据集/训练超参不同），不影响导出。
 
@@ -2905,7 +3072,9 @@ python tools/deployment/export_onnx.py --check \
 
 - 坐标为 640×640 输入图坐标系，按 score 降序；
 - 无 NMS、无图内阈值过滤；
-- opset 17，890 个节点，12 个 `LayerNormalization`。
+- 默认：opset 17，约 890 个节点，9 个 `GridSample`；
+- `--gather-deform`：约 1763 个节点，0 个 `GridSample`；
+- 两种模式 I/O 相同：`images [N,3,640,640]` → `output [N,300,6]`，动态 batch 正常。
 
 6. Python 推理验证
 
@@ -3076,7 +3245,9 @@ ${TRTEXEC} --onnx=dfine_s_obj2coco.onnx \
   --saveEngine=dfine_s_obj2coco.FP32.trtmodel
 ```
 
-- FP16 可选：追加 `--fp16`；若置信度异常改用 FP32。
+- **默认 GridSample 版本不需要重建 engine**：默认 ONNX 与之前的版本完全一致（sha256 相同），原来的 FP32 engine 可直接使用；本机 RTX 4060 FP32 约 5.44–5.47 ms/图。
+- 切换到 `--gather-deform` 需删除/重命名旧 engine 后重新构建；本机 FP32 engine 约 5.71 ms/图。
+- 默认推荐 FP32。TRT 8.6.x + FP32 用默认 GridSample；TRT 10.x + strongly-typed 若 AP 下降，改用 `--gather-deform`（FP16 部署请先验证）。
 - 引擎输出 `output: [1, 300, 6]`，无需 NMS。
 
 8. 执行
@@ -3085,12 +3256,19 @@ ${TRTEXEC} --onnx=dfine_s_obj2coco.onnx \
 make dfine -j64
 ```
 
-首次运行会自动由 `dfine_s_obj2coco.onnx` 构建 `workspace/dfine_s_obj2coco.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/dfine_s_obj2coco_D-FINE_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_dfine.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。
+首次运行会自动由 `dfine_s_obj2coco.onnx` 构建 `workspace/dfine_s_obj2coco.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/dfine_s_obj2coco_D-FINE_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_dfine.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成），并按 4.1 验证精度。
 
 **实现说明**：C++ 推理任务位于 `src/application/app_dfine`：
 - 预处理同 `app_rtdetr`：拉伸 resize 640×640、RGB、`/255`，无 letterbox、无 mean/std；
 - 后处理参照 YOLOv10 的 NMS-free decode kernel：`output` 为 `[N, 300, 6]`，按 score 过滤后直接读框，无 NMS；
-- 框映射：kernel 内 `x *= W/640`、`y *= H/640` 并裁剪到原图边界。
+- 框映射：kernel 内 `x *= W/640`、`y *= H/640` 并裁剪到原图边界；
+- **本次改动不需要改 C++ decode kernel**：默认 GridSample 版本继续使用原 engine；只有切换到 `--gather-deform` 时才需要重新构建 engine。
+
+9. 验证
+
+- 远程 COCO2017val 全量 5000 张（FP32）：TRT 8.6.1 默认 GridSample AP **0.5073**（与 PyTorch 持平）；TRT 10.16.1 strongly-typed 原始 ONNX **0.4722**，改用 `--gather-deform` 后 **0.5051**；
+- 本地 RTX 4060 FP32：默认约 5.44–5.47 ms/图，gather 约 5.71 ms/图；
+- 默认 engine 在 `car.jpg` 上输出 10 框；两种导出模式动态 batch 1/2 正常。
 
 </details>
 
