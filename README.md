@@ -145,7 +145,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 | 类别 | 已支持模型 |
 | :--- | :--- |
-| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · RT-DETR · RF-DETR · D-FINE |
+| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · NanoDet · RT-DETR · RF-DETR · D-FINE |
 | 分类 | YOLOv8-Cls · YOLO11-Cls · YOLO26-Cls |
 | 分割 | YOLOv8-Seg · YOLO11-Seg · YOLO26-Seg · YOLO26-Sem |
 | 姿态 | YOLOv8-Pose · YOLO11-Pose · YOLO26-Pose · RTMO |
@@ -158,7 +158,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 **任务文档**：按模型系列分组，点击系列标题展开；每个模型仍可单独折叠。
 
-[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [DETR](#docs-detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
+[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [NanoDet](#docs-nanodet) · [DETR](#docs-detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
 
 <a id="docs-yolo-classic" name="docs-yolo-classic"></a>
 
@@ -1982,6 +1982,447 @@ make yolo_depth -j64
 如需单图或视频演示，取消 `src/application/app_yolo_depth.cpp` 中 `test_single_image()` / `test_video()` 的注释即可：单图输出 `Result-YoloDepth.jpg`（原图 | 深度 | 叠加）和 `Result-YoloDepth.tiff`，视频输出 `result_yolo_depth.mp4`。
 
 注意：YOLO26-Depth 的预处理是直接拉伸到 768x768（`scale_fill=True`），**不是 letterbox**，也没有 114 灰边填充；归一化仅为 `/255`。ONNX 输出已经是米制深度，C++ 端只需做 `align_corners=True` 的 bilinear 缩放到原图分辨率。
+
+</details>
+
+</details>
+
+<a id="docs-nanodet" name="docs-nanodet"></a>
+
+<details>
+<summary><b>轻量检测</b> · NanoDet</summary>
+
+<details>
+<summary>NanoDet支持</summary>
+
+1. 前置条件
+
+- **TensorRT >= 8.6**
+- Python 3.11、PyTorch >= 1.10（本项目验证环境为 PyTorch 2.2.2）
+- `onnx`、`onnxsim`、`opencv-python`
+- 以下流程在 **NanoDet-Plus-m-416（COCO，80 类）** 上验证。
+
+2. 下载 NanoDet 与权重
+
+```shell
+git clone https://github.com/RangiLyu/nanodet.git
+cd nanodet
+mkdir -p checkpoints
+wget https://github.com/RangiLyu/nanodet/releases/download/v1.0.0-alpha-1/nanodet-plus-m_416_checkpoint.ckpt \
+  -O checkpoints/nanodet-plus-m_416_checkpoint.ckpt
+```
+
+3. 安装环境
+
+```shell
+conda create -n nanodet python=3.11.9 -y
+conda activate nanodet
+pip install -r requirements.txt
+pip install onnx onnxsim
+```
+
+> 官方 `requirements.txt` 将 torch 限制在 `<2.0`。如果使用 torch >= 2.0（例如本项目验证用的 2.2.2），需要对下面的 `collate.py` 做兼容补丁；使用官方 torch 1.x 时可跳过该补丁。
+
+4. 兼容性与动态 batch 修改
+
+**（1）torch >= 2.0 兼容**：`nanodet/data/collate.py`
+
+```python
+try:
+    from torch._six import string_classes
+except ImportError:  # torch >= 2.0 removed torch._six
+    string_classes = str
+```
+
+**（2）动态 batch 导出**：`nanodet/model/backbone/shufflenetv2.py` 的 `channel_shuffle`
+
+```python
+def channel_shuffle(x, groups):
+    _, num_channels, height, width = x.data.size()
+    channels_per_group = num_channels // groups
+
+    # 用 -1 推断 batch，避免 ONNX Reshape 把 batch 固化成 1
+    x = x.view(-1, groups, channels_per_group, height, width)
+    x = torch.transpose(x, 1, 2).contiguous()
+    x = x.view(-1, num_channels, height, width)
+    return x
+```
+
+5. 导出 ONNX
+
+NanoDet 官方 `tools/export_onnx.py` 只导出原始 head 输出。这里导出一个更适合部署的 **yolo84** 格式：DFL/bbox 已在 ONNX 内完成，输出与 YOLOv8 的 `[cx,cy,w,h,80类]` 布局一致。
+
+在 nanodet 根目录新建 `export.py`：
+
+```python
+import math
+
+import torch
+import torch.nn as nn
+
+from nanodet.model.arch import build_model
+from nanodet.util import Logger, cfg, load_config, load_model_weight
+
+
+class NanoDetYolo84(nn.Module):
+    """输出 [N, P, 84] = cx, cy, w, h, 80 class scores (sigmoid)."""
+
+    def __init__(self, model, input_size=(416, 416)):
+        super().__init__()
+        self.model = model
+        head = model.head
+        self.num_classes = head.num_classes
+        self.reg_max = head.reg_max
+        self.input_w, self.input_h = input_size
+
+        centers, strides = [], []
+        for stride in head.strides:
+            fh = math.ceil(self.input_h / stride)
+            fw = math.ceil(self.input_w / stride)
+            y, x = torch.meshgrid(
+                torch.arange(fh, dtype=torch.float32) * stride,
+                torch.arange(fw, dtype=torch.float32) * stride,
+                indexing="ij",
+            )
+            centers.append(torch.stack([x.flatten(), y.flatten()], dim=-1))
+            strides.append(torch.full((fh * fw, 4), float(stride)))
+
+        self.register_buffer("centers", torch.cat(centers, dim=0))
+        self.register_buffer("strides", torch.cat(strides, dim=0))
+        self.register_buffer(
+            "project", torch.linspace(0, self.reg_max, self.reg_max + 1)
+        )
+        self.num_points = self.centers.shape[0]
+
+    def forward(self, images):
+        # 导出时 head 走 _forward_onnx 分支，class 分数已经 sigmoid
+        raw = self.model(images)  # [N, P, 80 + 4*(reg_max+1)]
+        n = raw.shape[0]
+        p = self.num_points
+
+        cls = raw[..., : self.num_classes]
+        reg = raw[..., self.num_classes :].reshape(n, p, 4, self.reg_max + 1)
+
+        # DFL: 8-bin softmax + 期望
+        dis = torch.nn.functional.linear(reg.softmax(dim=-1), self.project)
+        dis = dis * self.strides
+
+        cx = self.centers[:, 0]
+        cy = self.centers[:, 1]
+        x1 = (cx - dis[..., 0]).clamp(0, self.input_w)
+        y1 = (cy - dis[..., 1]).clamp(0, self.input_h)
+        x2 = (cx + dis[..., 2]).clamp(0, self.input_w)
+        y2 = (cy + dis[..., 3]).clamp(0, self.input_h)
+
+        # 输出为 YOLO 风格 [cx, cy, w, h, classes]
+        cx2 = (x1 + x2) * 0.5
+        cy2 = (y1 + y2) * 0.5
+        boxes = torch.stack([cx2, cy2, x2 - x1, y2 - y1], dim=-1)
+        out = torch.cat([boxes, cls], dim=-1)
+
+        # 固定输出后两维，避免 onnxsim 推成符号维
+        return out.reshape(images.shape[0], p, self.num_classes + 4)
+
+
+load_config(cfg, "config/nanodet-plus-m_416.yml")
+logger = Logger(0, "workspace/export_logs", False)
+model = build_model(cfg.model)
+checkpoint = torch.load(
+    "checkpoints/nanodet-plus-m_416_checkpoint.ckpt", map_location="cpu"
+)
+load_model_weight(model, checkpoint, logger)
+model.eval()
+
+export_model = NanoDetYolo84(model, (416, 416)).eval()
+dummy = torch.randn(1, 3, 416, 416)
+
+torch.onnx.export(
+    export_model,
+    dummy,
+    "nanodet-plus-m_416.onnx",
+    input_names=["images"],
+    output_names=["output"],
+    dynamic_axes={"images": {0: "N"}, "output": {0: "N"}},
+    opset_version=11,
+    verbose=False,
+    do_constant_folding=True,
+)
+```
+
+```shell
+cd nanodet
+python export.py
+```
+
+输出 `nanodet-plus-m_416.onnx`。
+
+6. 模型 I/O
+
+| 名称 | 类型 | 形状 | 说明 |
+|---|---|---|---|
+| `images` | float32 | `[N, 3, 416, 416]` | BGR、归一化后输入 |
+| `output` | float32 | `[N, 3598, 84]` | `cx, cy, w, h, 80 类分数` |
+
+- `3598 = 52² + 26² + 13² + 7²`，对应 stride 8/16/32/64；
+- 类别分数已 sigmoid；
+- DFL 已在 ONNX 内完成；
+- 坐标位于 416×416 输入图坐标系，已 clamp 到 `[0,416]`；
+- 不含 NMS，NMS 在 C++/TensorRT 端执行。
+
+7. 完整 ONNX 推理脚本
+
+下面脚本可以直接运行，依赖 `opencv-python`、`numpy`、`onnxruntime`：
+
+```python
+"""
+NanoDet-Plus 极简 ONNX 推理脚本（yolo84 输出，供 C++ 移植对照）.
+
+模型:
+    nanodet-plus-m_416.onnx
+    input  : images  float32 [1, 3, 416, 416]
+    output : [1, 3598, 84] = cx, cy, w, h, 80 class scores
+             类别分数已 sigmoid；DFL 已在 ONNX 图内完成
+             坐标位于 416x416 输入图坐标系
+
+预处理（与 NanoDet 官方 keep_ratio=False 配置一致）:
+    1. cv2.imread 读入 BGR
+    2. 各向异性缩放 (W,H) -> (416,416)（无 letterbox / padding）
+    3. 保持 BGR，/255，按 BGR 顺序减均值除标准差
+       注意：不能做 BGR->RGB
+    4. HWC -> CHW -> [1,3,416,416]
+
+后处理:
+    1. 遍历 3598 个点，取 80 类 argmax -> label / confidence
+    2. conf 过滤，cxcywh -> xyxy
+    3. 用预处理矩阵的逆矩阵映射回原图
+    4. 按类别做 NMS（IoU 0.6，最多 100 个）
+"""
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+INPUT_SIZE = 416
+ONNX_PATH = "nanodet-plus-m_416.onnx"
+IMAGE_PATH = "../car.jpg"
+OUTPUT_PATH = "infer_onnx.jpg"
+CONF_THRES = 0.35
+IOU_THRES = 0.6
+MAX_DET = 100
+
+MEAN = np.array([103.53, 116.28, 123.675], dtype=np.float32)  # BGR
+STD = np.array([57.375, 57.12, 58.395], dtype=np.float32)  # BGR
+
+COCO_NAMES = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
+    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
+    "toothbrush",
+]
+
+
+def preprocess(image, dst_size=INPUT_SIZE):
+    height, width = image.shape[:2]
+
+    # 官方 keep_ratio=False：x/y 各自缩放，无 padding
+    scale_x = dst_size / width
+    scale_y = dst_size / height
+    M = np.array([[scale_x, 0, 0], [0, scale_y, 0]], dtype=np.float32)
+
+    img_pre = cv2.warpAffine(
+        image, M, (dst_size, dst_size),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+    )
+    IM = cv2.invertAffineTransform(M)  # 后处理映射回原图
+
+    # 官方实现: (img/255 - mean/255) / (std/255) == (img - mean) / std
+    img_pre = (img_pre.astype(np.float32) - MEAN) / STD  # 保持 BGR，不做 RGB 转换
+    img_pre = img_pre.transpose(2, 0, 1)[None]  # [1,3,416,416]
+    return img_pre, IM
+
+
+def iou(box1, box2):
+    left = max(box1[0], box2[0])
+    top = max(box1[1], box2[1])
+    right = min(box1[2], box2[2])
+    bottom = min(box1[3], box2[3])
+    cross = max(right - left, 0) * max(bottom - top, 0)
+    area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
+    area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
+    union = area1 + area2 - cross
+    return 0 if cross == 0 or union == 0 else cross / union
+
+
+def NMS(boxes, iou_thres):
+    remove = [False] * len(boxes)
+    keep = []
+    for i, ibox in enumerate(boxes):
+        if remove[i]:
+            continue
+        keep.append(ibox)
+        for j in range(i + 1, len(boxes)):
+            if remove[j]:
+                continue
+            jbox = boxes[j]
+            if ibox[5] != jbox[5]:  # NanoDet 官方 NMS 按类别
+                continue
+            if iou(ibox, jbox) > iou_thres:
+                remove[j] = True
+        if len(keep) >= MAX_DET:
+            break
+    return keep
+
+
+def postprocess(pred, IM, img_shape, conf_thres=CONF_THRES, iou_thres=IOU_THRES):
+    height, width = img_shape[:2]
+    boxes = []
+
+    for item in pred[0]:
+        # item: [cx, cy, w, h, class_0 ... class_79]
+        cx, cy, w, h = item[:4]
+        label = int(item[4:].argmax())
+        confidence = float(item[4 + label])
+        if confidence < conf_thres:
+            continue
+
+        left = cx - w * 0.5
+        top = cy - h * 0.5
+        right = cx + w * 0.5
+        bottom = cy + h * 0.5
+
+        # 416 输入坐标 -> 原图坐标
+        left = IM[0, 0] * left + IM[0, 2]
+        right = IM[0, 0] * right + IM[0, 2]
+        top = IM[1, 1] * top + IM[1, 2]
+        bottom = IM[1, 1] * bottom + IM[1, 2]
+
+        left = float(np.clip(left, 0, width))
+        right = float(np.clip(right, 0, width))
+        top = float(np.clip(top, 0, height))
+        bottom = float(np.clip(bottom, 0, height))
+
+        boxes.append([left, top, right, bottom, confidence, label])
+
+    boxes = sorted(boxes, key=lambda x: x[4], reverse=True)
+    return NMS(boxes, iou_thres)
+
+
+def hsv2bgr(h, s, v):
+    h_i = int(h * 6)
+    f = h * 6 - h_i
+    p = v * (1 - s)
+    q = v * (1 - f * s)
+    t = v * (1 - (1 - f) * s)
+    r, g, b = 0, 0, 0
+    if h_i == 0:
+        r, g, b = v, t, p
+    elif h_i == 1:
+        r, g, b = q, v, p
+    elif h_i == 2:
+        r, g, b = p, v, t
+    elif h_i == 3:
+        r, g, b = p, q, v
+    elif h_i == 4:
+        r, g, b = t, p, v
+    elif h_i == 5:
+        r, g, b = v, p, q
+    return int(b * 255), int(g * 255), int(r * 255)
+
+
+def random_color(label):
+    h_plane = (((label << 2) ^ 0x937151) % 100) / 100.0
+    s_plane = (((label << 3) ^ 0x315793) % 100) / 100.0
+    return hsv2bgr(h_plane, s_plane, 1)
+
+
+if __name__ == "__main__":
+    image = cv2.imread(IMAGE_PATH)
+    assert image is not None, f"cannot read {IMAGE_PATH}"
+
+    img_pre, IM = preprocess(image)
+
+    session = ort.InferenceSession(ONNX_PATH, providers=["CPUExecutionProvider"])
+    pred = session.run(None, {"images": img_pre})[0]  # [1, 3598, 84]
+
+    boxes = postprocess(pred, IM, image.shape)
+
+    for obj in boxes:
+        left, top, right, bottom = int(obj[0]), int(obj[1]), int(obj[2]), int(obj[3])
+        confidence, label = float(obj[4]), int(obj[5])
+        color = random_color(label)
+        cv2.rectangle(image, (left, top), (right, bottom), color, 2, cv2.LINE_AA)
+        caption = f"{COCO_NAMES[label]} {confidence:.2f}"
+        w, _ = cv2.getTextSize(caption, 0, 1, 2)[0]
+        cv2.rectangle(image, (left - 3, top - 33), (left + w + 10, top), color, -1)
+        cv2.putText(image, caption, (left, top - 5), 0, 1, (0, 0, 0), 2, 16)
+
+    cv2.imwrite(OUTPUT_PATH, image)
+    print(f"{len(boxes)} detections saved to {OUTPUT_PATH}")
+```
+
+8. 前后处理要点
+
+**预处理**
+
+- `cv2.imread` 读入 **BGR**，不要转 RGB；
+- `warpAffine` 各向异性缩放到 416×416（无 letterbox、无 padding）：
+  `scale_x = 416 / W`，`scale_y = 416 / H`；
+- 在 0~255 图像上直接做 `(img - mean) / std`，mean/std 均为 **BGR 顺序**：
+  `[103.53, 116.28, 123.675]`、`[57.375, 57.12, 58.395]`；
+- HWC → CHW → `[1,3,416,416]`。
+
+**后处理**
+
+- 输出 `[1,3598,84]`：前 4 列 `cx,cy,w,h`，后 80 列类别分数（已 sigmoid）；
+- `label = argmax(classes)`，`confidence = classes[label]`，按 `conf_thres` 过滤
+  （展示常用 0.35；官方 NMS 入口阈值为 0.05）；
+- `cxcywh → xyxy`，用预处理矩阵的逆矩阵映射回原图，并 clip 到图像边界；
+- 按 confidence 降序，**每类 NMS**（IoU=0.6，最多 100 个）；
+- ONNX 已完成 DFL 和 sigmoid，C++ 端不需要重复实现。
+
+9. engine 生成
+
+```shell
+cp nanodet-plus-m_416.onnx tensorRT_Pro-Vision/workspace
+cd tensorRT_Pro-Vision/workspace
+# 在 build.sh 中追加（动态 batch）
+${TRTEXEC} --onnx=nanodet-plus-m_416.onnx \
+  --minShapes=images:1x3x416x416 \
+  --optShapes=images:1x3x416x416 \
+  --maxShapes=images:16x3x416x416 \
+  --saveEngine=nanodet-plus-m_416.FP32.trtmodel
+```
+
+- FP16 可选：追加 `--fp16`；若精度异常改用 FP32。
+- 输出 `output: [1, 3598, 84]`。
+
+10. 执行
+
+```shell
+make nanodet -j64
+```
+
+首次运行会自动由 `nanodet-plus-m_416.onnx` 构建 `workspace/nanodet-plus-m_416.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/nanodet-plus-m_416_NanoDet_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_nanodet.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。
+
+**实现说明**：C++ 推理任务位于 `src/application/app_nanodet`：
+- 预处理：BGR 经 warpAffine 各向异性缩放到 416×416，直接 `(x - mean)/std`（mean/std 为 BGR 顺序，不做 RGB 转换）；
+- 后处理：复用 YOLOv8 风格的 decode（80 类 argmax、`cxcywh → xyxy`），按类别 NMS（IoU=0.6）；
+- **不需要 DFL、不需要 sigmoid**（ONNX 已处理）；坐标在 kernel 内按 `W/416`、`H/416` 映射回原图并裁剪。
+
+11. 验证结果
+
+- ONNX vs 官方 PyTorch（`conf >= 0.35`）：5 vs 5 个检测；
+- 类别分数最大差：0；
+- 框最大差：≤ 0.034 px；
 
 </details>
 

@@ -13,6 +13,7 @@ int app_bytetrack();
 int app_rtdetr();
 int app_rfdetr();
 int app_dfine();
+int app_nanodet();
 int app_rtmo();
 int app_ppocr();
 int app_laneatt();
@@ -48,6 +49,8 @@ int main(int argc, char** argv){
         app_rfdetr();
     }else if(strcmp(method, "dfine") == 0){
         app_dfine();
+    }else if(strcmp(method, "nanodet") == 0){
+        app_nanodet();
     }else if(strcmp(method, "rtmo") == 0){
         app_rtmo();
     }else if(strcmp(method, "ppocr") == 0){
@@ -70,7 +73,7 @@ int main(int argc, char** argv){
         printf("Unknow method: %s\n", method);
         printf(
             "Help: \n"
-            "    ./pro method[yolo、yolo_cls、yolo_seg、yolo_sem、yolo_depth、yolo_pose、rtdetr、rfdetr、dfine、test_yolo_map]\n"
+            "    ./pro method[yolo、yolo_cls、yolo_seg、yolo_sem、yolo_depth、yolo_pose、rtdetr、rfdetr、dfine、nanodet、test_yolo_map]\n"
             "\n"
             "    ./pro yolo\n"
             "    ./pro yolo_cls\n"

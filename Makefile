@@ -141,6 +141,9 @@ rfdetr : workspace/pro
 dfine : workspace/pro
 	@cd workspace && ./pro dfine
 
+nanodet : workspace/pro
+	@cd workspace && ./pro nanodet
+
 rtmo : workspace/pro
 	@cd workspace && ./pro rtmo
 
