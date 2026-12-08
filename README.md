@@ -139,6 +139,58 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 - **动态 Batch + 三种精度**：FP32 / FP16 / INT8，内置 Entropy 与 MinMax 校准器。
 - **模块化扩展**：新增任务只需实现 `preprocess()`、`worker()` 和后处理 kernel。
 
+## 并发与多线程使用建议
+
+每个 `create_infer` 实例内部有独立的 worker 线程、CUDA stream、engine/context 和预处理缓冲。**不要为每张图、每个线程各创建一个引擎实例**；按目标选择下面的模式：
+
+| 模式 | 适用场景 | 要点 |
+| :--- | :--- | :--- |
+| **单实例 + 批处理**（推荐） | 多图/多路视频，追求吞吐 | 一个 `Infer` 用 `commits(images)` 攒批；内部 worker 与 tensor 池让预处理和推理重叠，显存最省 |
+| 单实例 + 多线程提交 | 请求式服务 | `commit()` 线程安全，但预处理在调用线程执行，排队会拉高单请求延迟 |
+| 实例池 | 多路流、需要延迟隔离 | 实例**串行创建**再并发使用；消费级卡建议 2–4 个；每实例用较小 max batch，显存/engine ×N |
+| 多 GPU | 吞吐横向扩展 | `Yolo::create_multi_gpu_infer()` 按卡轮询；近似线性 |
+| 多进程 | Python/GIL、故障隔离 | 每进程独立 CUDA context；显存 ×进程数；进程多时可用 MPS |
+| 多模型流水线 | detector → tracker/OCR 等 | 每模型一个实例，队列串接；同一帧内的串行模型不会因多线程变快 |
+
+补充：
+
+- 输入能拿到 `GPUBGR` / `GPUYUVNV12` 设备指针时优先走 `yolo_gpuptr`，避免 H2D；CPU 上传用 pinned + 异步拷贝并与推理重叠；
+- 单实例高吞吐可开启 `use_multi_preprocess_stream=true`；实例池多时慎用（每个预处理 tensor 会建一条流）；
+- 按实际批量设置 max batch，避免每个实例都按 16 预留显存；
+- 用吞吐 + p99 延迟评估，不要只看 `nvidia-smi` 的 GPU 利用率（batch=1 时利用率低是正常的）；
+- worker 的 GPU 结果缓冲已绑定各自引擎流，多实例不会在结果回读时互相等待。
+
+**最小示例（单实例批处理）**
+
+```cpp
+auto engine = Yolo::create_infer("yolo26s.FP32.trtmodel", Yolo::Type::YOLO26, 0);
+
+std::vector<cv::Mat> batch = {img0, img1, img2, img3};
+auto futures = engine->commits(batch);          // 一次提交整批
+for(auto& fut : futures){
+    auto boxes = fut.get();
+    // draw / downstream
+}
+```
+
+**最小示例（实例池）**
+
+```cpp
+std::vector<std::shared_ptr<Yolo::Infer>> pool;
+for(int i = 0; i < 2; ++i)                       // 串行创建，避免 TRT 反序列化竞争
+    pool.emplace_back(Yolo::create_infer("yolo26s.FP32.trtmodel", Yolo::Type::YOLO26, 0));
+
+std::vector<std::thread> workers;
+for(size_t i = 0; i < pool.size(); ++i){
+    workers.emplace_back([&, i](){
+        auto boxes = pool[i]->commit(frames[i]).get();
+        // draw / downstream
+    });
+}
+for(auto& worker : workers)
+    worker.join();
+```
+
 <a id="supported-tasks" name="supported-tasks"></a>
 
 ## Supported Tasks
