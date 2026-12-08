@@ -113,7 +113,7 @@ cmake .. && make -j$(nproc)
 
 ## What's New
 
-- **2026/12**：新增 D-FINE、NanoDet 检测；YOLO GPU 指针输入（`yolo_gpuptr`）；并发/多线程示例（`yolo_multi_thread`）；补充 D-FINE 在 TensorRT 10.x 下的 gather-bilinear 导出说明。
+- **2026/12**：新增 D-FINE、NanoDet 检测；YOLO GPU 指针输入（`yolo_gpuptr`）；并发/多线程示例（`yolo_multi_thread`）；补充 D-FINE 在 TensorRT 10.x 批量推理下的 gather-bilinear 导出说明。
 - **2026/10**：新增 **YOLO26-Depth** 单目米制深度估计，支持动态 batch、`align_corners` 后处理与 Spectral/metric 可视化。
 - **2026/6/26**：TensorRT 10.x 全面支持；移除 vendored ONNX parser 与 protobuf 依赖；修复 `getMaxBatchSize()` 警告；仓库更名为 **tensorRT_Pro-Vision**。
 
@@ -2473,7 +2473,7 @@ ${TRTEXEC} --onnx=nanodet-plus-m_416.onnx \
 make nanodet -j64
 ```
 
-首次运行会自动由 `nanodet-plus-m_416.onnx` 构建 `workspace/nanodet-plus-m_416.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/nanodet-plus-m_416_NanoDet_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_nanodet.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。
+首次运行会自动由 `nanodet-plus-m_416.onnx` 构建 `workspace/nanodet-plus-m_416.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/nanodet-plus-m_416_NanoDet_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_nanodet.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。本机 A30 / TRT 10.16.1 实测 FP16 与 FP32 检出结果一致，约 0.69 ms/图。
 
 **实现说明**：C++ 推理任务位于 `src/application/app_nanodet`：
 - 预处理：BGR 经 warpAffine 各向异性缩放到 416×416，直接 `(x - mean)/std`（mean/std 为 BGR 顺序，不做 RGB 转换）；
@@ -2888,7 +2888,9 @@ pip install onnx onnxsim
 
 **4.1 TensorRT 10.x 精度异常与 gather-bilinear 导出**
 
-TensorRT 10.x + strongly-typed（构建标志，不等同于 FP16）直接推理上面导出的原始 ONNX（含 `GridSample`）时，D-FINE-S 的 COCO AP 会从 0.5073 降到 0.4722（约 −3.5 AP）；改用 gather-bilinear 导出（不含 `GridSample`）后恢复到 0.5051。TRT 8.6.x + FP32 不受影响，保持默认导出即可；FP16 部署建议先跑一次 COCO 验证。
+TensorRT 10.x 推理原始 ONNX（含 `GridSample`）时，**batch > 1 会精度退化（batch 越大越明显，batch = 1 正常），普通 FP32 也会复现**；改用 gather-bilinear 导出后结果与 ONNX Runtime 一致。COCO 全量验证：strongly-typed 下 AP 0.5073 → 0.4722，gather 恢复至 0.5051；本机 A30 FP32 batch=6 最大置信度偏差 0.54，gather 在 batch=6/16 均 ≤0.013。
+
+TRT 8.6.x + FP32 不受影响；**TRT 10.x 且 batch > 1 时必须使用 `--gather-deform` 导出**（单图可用默认版本）。FP16 gather 在 batch=6 下与 ORT 最大置信度偏差 ≤0.033、检出框数基本一致；生产部署仍建议跑 COCO 验证。
 
 导出时加 `--gather-deform`（默认关闭）：
 
@@ -2915,7 +2917,7 @@ def _grid_sample_bilinear_manual(value, grid):
 
     Equivalent to F.grid_sample(..., mode="bilinear", padding_mode="zeros",
     align_corners=False), but avoids ONNX GridSample, which can lose
-    accuracy under TensorRT 10.x strongly-typed builds.
+    accuracy under TensorRT 10.x batch inference.
     """
     assert grid.dim() == 4, f"expected 4D grid, got {grid.dim()}D"
     n, c, h, w = value.shape
@@ -3016,7 +3018,7 @@ def _sanitize_inf_initializers(onnx_file, fill=1e4):
         action="store_true",
         default=False,
         help="Export deformable attention with gather-bilinear (no GridSample). "
-        "Use for TensorRT 10.x strongly-typed/FP16 deployments or if TensorRT GridSample causes AP drift.",
+        "Use for TensorRT 10.x batch > 1 deployments or if TensorRT GridSample causes AP drift.",
     )
 ```
 
@@ -3059,7 +3061,7 @@ python tools/deployment/export_onnx.py --check \
   -r dfine_s_obj2coco.pth
 ```
 
-TensorRT 10.x + strongly-typed 出现精度异常时，使用 `--gather-deform` 重新导出（见 4.1；FP16 部署请先验证）。
+TensorRT 10.x 且需要批量推理（batch > 1）时，使用 `--gather-deform` 重新导出（见 4.1；单图 batch=1 可用默认导出，FP16 部署请先验证）。
 
 > 权重官方对应配置为 `configs/dfine/objects365/dfine_hgnetv2_s_obj2coco.yml`；上面沿用已验证命令使用 `dfine_hgnetv2_s_coco.yml`，两者模型结构一致（仅数据集/训练超参不同），不影响导出。
 
@@ -3245,9 +3247,9 @@ ${TRTEXEC} --onnx=dfine_s_obj2coco.onnx \
   --saveEngine=dfine_s_obj2coco.FP32.trtmodel
 ```
 
-- **默认 GridSample 版本不需要重建 engine**：默认 ONNX 与之前的版本完全一致（sha256 相同），原来的 FP32 engine 可直接使用；本机 RTX 4060 FP32 约 5.44–5.47 ms/图。
-- 切换到 `--gather-deform` 需删除/重命名旧 engine 后重新构建；本机 FP32 engine 约 5.71 ms/图。
-- 默认推荐 FP32。TRT 8.6.x + FP32 用默认 GridSample；TRT 10.x + strongly-typed 若 AP 下降，改用 `--gather-deform`（FP16 部署请先验证）。
+- **TRT 8.6.x**：默认 GridSample 版本不需要重建 engine（ONNX sha256 与之前一致），本机 RTX 4060 FP32 约 5.44–5.47 ms/图。
+- **TRT 10.x**：batch > 1 时必须使用 `--gather-deform` 版本，删除/重命名旧 engine 后重新构建，本机 FP32 gather engine 约 5.71 ms/图；batch = 1 单图推理可用默认版本。
+- 默认推荐 FP32；FP16 部署请先跑一次 COCO 验证。
 - 引擎输出 `output: [1, 300, 6]`，无需 NMS。
 
 8. 执行
@@ -3256,19 +3258,19 @@ ${TRTEXEC} --onnx=dfine_s_obj2coco.onnx \
 make dfine -j64
 ```
 
-首次运行会自动由 `dfine_s_obj2coco.onnx` 构建 `workspace/dfine_s_obj2coco.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/dfine_s_obj2coco_D-FINE_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_dfine.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成），并按 4.1 验证精度。
+首次运行会自动由 `dfine_s_obj2coco.onnx` 构建 `workspace/dfine_s_obj2coco.FP32.trtmodel`（max batch 16），推理结果保存到 `workspace/dfine_s_obj2coco_D-FINE_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_dfine.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成），并按 4.1 验证精度。TRT 10.x 批量推理请按 4.1 使用 `--gather-deform` 导出的 ONNX（文件仍命名为 `dfine_s_obj2coco.onnx`）。
 
 **实现说明**：C++ 推理任务位于 `src/application/app_dfine`：
 - 预处理同 `app_rtdetr`：拉伸 resize 640×640、RGB、`/255`，无 letterbox、无 mean/std；
 - 后处理参照 YOLOv10 的 NMS-free decode kernel：`output` 为 `[N, 300, 6]`，按 score 过滤后直接读框，无 NMS；
 - 框映射：kernel 内 `x *= W/640`、`y *= H/640` 并裁剪到原图边界；
-- **本次改动不需要改 C++ decode kernel**：默认 GridSample 版本继续使用原 engine；只有切换到 `--gather-deform` 时才需要重新构建 engine。
+- **两种 ONNX 的 C++ decode 完全相同**：I/O 均为 `images [N,3,640,640]` → `output [N,300,6]`；切换 `--gather-deform` 只需替换 ONNX 并重建 engine。
 
 9. 验证
 
 - 远程 COCO2017val 全量 5000 张（FP32）：TRT 8.6.1 默认 GridSample AP **0.5073**（与 PyTorch 持平）；TRT 10.16.1 strongly-typed 原始 ONNX **0.4722**，改用 `--gather-deform` 后 **0.5051**；
 - 本地 RTX 4060 FP32：默认约 5.44–5.47 ms/图，gather 约 5.71 ms/图；
-- 默认 engine 在 `car.jpg` 上输出 10 框；两种导出模式动态 batch 1/2 正常。
+- 本地 A30 / TRT 10.16.1 批量推理（6 图，对比 ONNX Runtime）：原始 GridSample ONNX 最大置信度偏差 0.54、`zgjr` 检出框 17 → 5；gather ONNX 在 batch=6/16 下最大偏差 ≤0.013，检出框数与 ORT 一致；gather FP16（batch=6）最大偏差 ≤0.033，约 1.86 ms/图；默认 engine 在 `car.jpg` 上输出 10 框。
 
 </details>
 
