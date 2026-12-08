@@ -117,6 +117,9 @@ yolo : workspace/pro
 yolo_gpuptr : workspace/pro
 	@cd workspace && ./pro yolo_gpuptr
 
+yolo_multi_thread : workspace/pro
+	@cd workspace && ./pro yolo_multi_thread
+
 yolo_pose : workspace/pro
 	@cd workspace && ./pro yolo_pose
 

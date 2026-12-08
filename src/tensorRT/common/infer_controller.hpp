@@ -76,6 +76,9 @@ public:
 
     virtual std::vector<std::shared_future<Output>> commits(const std::vector<Input>& inputs){
 
+        if(inputs.empty())
+            return {};
+
         int batch_size = std::min((int)inputs.size(), this->tensor_allocator_->capacity());
         std::vector<Job> jobs(inputs.size());
         std::vector<std::shared_future<Output>> results(inputs.size());

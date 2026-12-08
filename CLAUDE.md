@@ -23,7 +23,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```shell
 cd workspace && ./pro <task_name>
-# e.g.: ./pro yolo, ./pro yolo_gpuptr, ./pro yolo_pose, ./pro bytetrack, ./pro rtmo, ./pro ppocr, ./pro yolo_depth, ./pro dfine, ./pro nanodet
+# e.g.: ./pro yolo, ./pro yolo_gpuptr, ./pro yolo_multi_thread, ./pro yolo_pose, ./pro bytetrack, ./pro rtmo, ./pro ppocr, ./pro yolo_depth, ./pro dfine, ./pro nanodet
 ```
 
 All available tasks are listed in `src/main.cpp` dispatch. The Makefile provides convenience targets: `make yolo`, `make yolo_pose`, `make depth_anything`, `make yolo_depth`, etc.
