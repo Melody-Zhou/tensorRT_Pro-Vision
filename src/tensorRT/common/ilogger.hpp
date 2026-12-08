@@ -8,6 +8,7 @@
 #include <tuple>
 #include <time.h>
 #include <cstdint>
+#include <cstddef>
 
 #if defined(_WIN32)
 #	define U_OS_WINDOWS
@@ -94,6 +95,13 @@ namespace iLogger{
     LogLevel get_log_level();
     void __log_func(const char* file, int line, LogLevel level, const char* fmt, ...);
     void destroy_logger();
+    void flush();  // 强制立即将缓存中的日志刷盘
+
+    // 单个日志文件大小上限，超出后按 <date>.1.txt ... <date>.N.txt 轮转
+    void set_log_size_limit(size_t bytes = 50 * 1024 * 1024, size_t rotate_files = 3);
+
+    // 按文件名日期清理旧日志；默认不开启，调用并启用后保留最近 keep_days 天
+    void set_log_retention(size_t keep_days = 2, bool enabled = true);
 
     string base64_decode(const string& base64);
     string base64_encode(const void* data, size_t size);

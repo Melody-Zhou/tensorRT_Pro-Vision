@@ -16,6 +16,11 @@
 #include <functional>
 #include <signal.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cctype>
+#include <cerrno>
+#include <unordered_set>
 
 #if defined(U_OS_WINDOWS)
 #	define HAS_UUID
@@ -39,19 +44,6 @@
 #	define strtok_s  strtok_r
 #endif
 
-
-#if defined(U_OS_LINUX)
-#define __GetTimeBlock						\
-    time_t timep;							\
-    time(&timep);							\
-    tm& t = *(tm*)localtime(&timep);
-#endif
-
-#if defined(U_OS_WINDOWS)
-#define __GetTimeBlock						\
-    tm t;									\
-    _getsystime(&t);
-#endif
 
 namespace iLogger{
 
@@ -93,27 +85,44 @@ namespace iLogger{
         return hsv2bgr(h_plane, s_plane, 1);
     }
 
+    // 获取本地时间（tm 结构），返回毫秒余数；跨平台且线程安全
+    static int get_local_time(struct tm& t){
+        auto now    = chrono::system_clock::now();
+        time_t secs = chrono::system_clock::to_time_t(now);
+#if defined(U_OS_WINDOWS)
+        localtime_s(&t, &secs);
+#else
+        localtime_r(&secs, &t);
+#endif
+        return static_cast<int>(chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    }
+
     string date_now() {
         char time_string[20];
-        __GetTimeBlock;
+        struct tm t;
+        get_local_time(t);
 
         sprintf(time_string, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
         return time_string;
     }
 
     string time_now(){
-        char time_string[20];
-        __GetTimeBlock;
+        char time_string[32];
+        struct tm t;
+        int ms = get_local_time(t);
 
-        sprintf(time_string, "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+        sprintf(time_string, "%04d-%02d-%02d %02d:%02d:%02d.%03d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, ms);
         return time_string;
     }
 
     size_t file_size(const string& file){
 #if defined(U_OS_LINUX)
         struct stat st;
-        stat(file.c_str(), &st);
-        return st.st_size;
+        int ret = stat(file.c_str(), &st);
+        while (ret == -1 && errno == EINTR) {
+            ret = stat(file.c_str(), &st);
+        }
+        return (ret == 0) ? st.st_size : 0;
 #elif defined(U_OS_WINDOWS)
         WIN32_FIND_DATAA find_data;
         HANDLE hFind = FindFirstFileA(file.c_str(), &find_data);
@@ -129,8 +138,11 @@ namespace iLogger{
 
 #if defined(U_OS_LINUX)
         struct stat st;
-        stat(file.c_str(), &st);
-        return st.st_mtim.tv_sec;
+        int ret = stat(file.c_str(), &st);
+        while (ret == -1 && errno == EINTR) {
+            ret = stat(file.c_str(), &st);
+        }
+        return (ret == 0) ? st.st_mtim.tv_sec : 0;
 #elif defined(U_OS_WINDOWS)
         INFOW("LastModify has not support on windows os");
         return 0;
@@ -280,7 +292,11 @@ namespace iLogger{
 #ifdef U_OS_WINDOWS
         return ::PathFileExistsA(path.c_str());
 #elif defined(U_OS_LINUX)
-        return access(path.c_str(), R_OK) == 0;
+        int ret = access(path.c_str(), R_OK);
+        while (ret == -1 && errno == EINTR) {
+            ret = access(path.c_str(), R_OK);
+        }
+        return ret == 0;
 #endif
     }
 
@@ -364,6 +380,11 @@ namespace iLogger{
         atomic<bool> keep_run_{false};
         shared_ptr<FILE> handler;
         bool logger_shutdown{false};
+        size_t log_size_limit_bytes = 256 * 1024 * 1024;
+        size_t log_rotate_files     = 10;
+        bool retention_enabled      = false;
+        size_t retention_keep_days  = 2;
+        string last_date;
 
         void write(const string& line) {
 
@@ -388,28 +409,50 @@ namespace iLogger{
             if (cache_.empty())
                 return;
 
+            string dir_snapshot;
+            size_t size_limit_bytes = 0;
+            size_t rotate_files     = 0;
+            bool retention          = false;
+            size_t keep_days        = 0;
             {
                 std::lock_guard<mutex> l(logger_lock_);
                 std::swap(local_, cache_);
+                dir_snapshot     = logger_directory;
+                size_limit_bytes = log_size_limit_bytes;
+                rotate_files     = log_rotate_files;
+                retention        = retention_enabled;
+                keep_days        = retention_keep_days;
             }
 
-            if (!local_.empty() and !logger_directory.empty()) {
+            if (local_.empty() || dir_snapshot.empty()) {
+                local_.clear();
+                return;
+            }
 
-                auto now = date_now();
-                auto file = format("%s%s.txt", logger_directory.c_str(), now.c_str());
-                if (!exists(file)) {
-                    handler.reset(fopen_mkdirs(file, "wb"), fclose);
-                }
-                else if (!handler) {
-                    handler.reset(fopen_mkdirs(file, "a+"), fclose);
-                }
+            auto now = date_now();
+            auto file = format("%s%s.txt", dir_snapshot.c_str(), now.c_str());
 
-                if (handler) {
-                    for (auto& line : local_)
-                        fprintf(handler.get(), "%s\n", line.c_str());
-                    fflush(handler.get());
-                    handler.reset();
-                }
+            if (retention && last_date != now) {
+                enforce_log_retention(dir_snapshot, now, keep_days);
+                last_date = now;
+            }
+
+            // 先做轮转检查（此时文件未被 fopen 持有），
+            // 避免 Windows 上 rename 打开的文件失败后 ofstream trunc 截断数据。
+            manage_size_by_rotation(file, size_limit_bytes, rotate_files);
+
+            if (!exists(file)) {
+                handler.reset(fopen_mkdirs(file, "wb"), fclose);
+            }
+            else if (!handler) {
+                handler.reset(fopen_mkdirs(file, "a+"), fclose);
+            }
+
+            if (handler) {
+                for (auto& line : local_)
+                    fprintf(handler.get(), "%s\n", line.c_str());
+                fflush(handler.get());
+                handler.reset();
             }
             local_.clear();
         }
@@ -431,7 +474,141 @@ namespace iLogger{
             flush();
         }
 
+        void manage_size_by_rotation(const string& base_file, size_t size_limit_bytes, size_t rotate_files){
+            if(size_limit_bytes == 0 || rotate_files == 0) return;
+
+            size_t current_size = file_size(base_file);
+            if(current_size <= size_limit_bytes) return;
+
+            string base_name = file_name(base_file, true);
+            string dir = directory(base_file);
+            auto dot_pos = base_name.rfind(".txt");
+
+            if(dot_pos == string::npos){
+                std::ofstream out(base_file, std::ios::out | std::ios::trunc);
+                return;
+            }
+
+            auto make_seg = [&](size_t k){
+                return format("%s%s.%zu.txt", dir.c_str(), base_name.substr(0, dot_pos).c_str(), k);
+            };
+
+            // delete the oldest segment
+            string oldest = make_seg(rotate_files);
+            if(exists(oldest)){
+                delete_file(oldest);
+            }
+
+            // rename in reverse order: .n-1->.n, ..., .1->.2
+            for(size_t k = rotate_files; k >= 2; --k){
+                string prev = make_seg(k - 1);
+                if(exists(prev)){
+                    string next = make_seg(k);
+                    std::rename(prev.c_str(), next.c_str());
+                }
+                if(k == 2) break;
+            }
+
+            string seg1 = make_seg(1);
+            std::rename(base_file.c_str(), seg1.c_str());
+            std::ofstream out_new(base_file, std::ios::out | std::ios::trunc);
+        }
+
+        // 从日志文件名中解析日期（YYYY-MM-DD），非日期命名的文件返回空串。
+        // 支持轮转分段命名，例如 2026-09-17.txt / 2026-09-17.8.txt -> 2026-09-17
+        static string log_file_date(const string& path){
+            string name = file_name(path, true);
+            auto pos_txt = name.rfind(".txt");
+            if(pos_txt == std::string::npos) return "";
+
+            string stem = name.substr(0, pos_txt);
+
+            // 去掉轮转分段后缀 ".N"
+            auto dot = stem.rfind(".");
+            if(dot != std::string::npos){
+                bool all_digit = true;
+                for(size_t i = dot + 1; i < stem.size(); ++i){
+                    if(!isdigit((unsigned char)stem[i])){
+                        all_digit = false;
+                        break;
+                    }
+                }
+                if(all_digit){
+                    stem = stem.substr(0, dot);
+                }
+            }
+
+            // YYYY-MM-DD
+            if(stem.size() == 10 && stem[4] == '-' && stem[7] == '-'){
+                return stem;
+            }
+            return "";
+        }
+
+        static vector<string> collect_log_dates(const string& dir){
+            vector<string> dates;
+            std::unordered_set<string> uniq;
+
+            auto files = find_files(dir, "*.txt", false, true);
+            for(const auto& path : files){
+                auto date = log_file_date(path);
+                if(!date.empty()){
+                    uniq.insert(date);
+                }
+            }
+            dates.assign(uniq.begin(), uniq.end());
+            std::sort(dates.begin(), dates.end());
+            return dates;
+        }
+
+        // 递归删除指定日期的全部日志。按文件名中的日期匹配，不依赖轮转编号连续。
+        // 返回实际删除的文件数，failed 返回删除失败的文件数。
+        static size_t remove_log_files_by_date(const string& dir, const string& date, size_t& failed){
+            failed = 0;
+            size_t removed = 0;
+
+            auto files = find_files(dir, "*.txt", false, true);
+            for(const auto& path : files){
+                if(log_file_date(path) != date){
+                    continue;
+                }
+                if(delete_file(path)){
+                    removed++;
+                }else{
+                    failed++;
+                }
+            }
+            return removed;
+        }
+
+        static void enforce_log_retention(const string& dir, const string& new_date, size_t keep_days){
+            auto dates = collect_log_dates(dir);
+            if(std::find(dates.begin(), dates.end(), new_date) == dates.end()){
+                dates.push_back(new_date);
+                std::sort(dates.begin(), dates.end());
+            }
+
+            while(dates.size() > keep_days){
+                auto old = dates.front();
+                dates.erase(dates.begin());
+
+                size_t failed = 0;
+                size_t removed = remove_log_files_by_date(dir, old, failed);
+
+                if(removed > 0){
+                    INFO("log retention: removed %zu file(s) for date %s", removed, old.c_str());
+                }else{
+                    INFOW("log retention: no file matched for date %s", old.c_str());
+                }
+                if(failed > 0){
+                    INFOE("log retention: failed to remove %zu file(s) for date %s", failed, old.c_str());
+                }
+            }
+        }
+
         void set_save_directory(const string& loggerDirectory) {
+            lock_guard<mutex> l(logger_lock_);
+
             logger_directory = loggerDirectory;
 
             if (logger_directory.empty())
@@ -476,6 +653,39 @@ namespace iLogger{
 
     void destroy_logger(){
         __g_logger.close();
+    }
+
+    void flush(){
+        __g_logger.flush();
+    }
+
+    void set_log_size_limit(size_t bytes, size_t rotate_files){
+        if(bytes == 0){
+            bytes = 1 * 1024 * 1024;
+        }
+        if(rotate_files > 10){
+            rotate_files = 10;
+        }
+
+        {
+            lock_guard<mutex> l(__g_logger.logger_lock_);
+            __g_logger.log_size_limit_bytes = bytes;
+            __g_logger.log_rotate_files     = rotate_files;
+        }
+        INFO("set log size limit: %zu bytes, rotate_files=%zu", bytes, rotate_files);
+    }
+
+    void set_log_retention(size_t keep_days, bool enable){
+        if(keep_days == 0){
+            keep_days = 1;
+        }
+
+        {
+            lock_guard<mutex> l(__g_logger.logger_lock_);
+            __g_logger.retention_keep_days = keep_days;
+            __g_logger.retention_enabled   = enable;
+        }
+        INFO("set log retention: enable=%d, keep_days=%zu", (int)enable, keep_days);
     }
 
     static void remove_color_text(char* buffer){
