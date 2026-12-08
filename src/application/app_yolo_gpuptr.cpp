@@ -96,6 +96,10 @@ static void inference_and_performance(int deviceid, const string& engine_file, T
     vector<uint8_t*> device_images;
     auto stream = (cudaStream_t)engine->stream();
 
+    // 演示用：一次性把 CPU 图像上传到 GPU，上传不计入下方推理耗时。
+    // 实际逐帧管线不要照搬这种 pageable + 每图同步的写法：
+    // 优先直接传 GPUBGR/GPUYUVNV12 设备指针；必须上传时使用 pinned staging
+    //（cudaMallocHost）+ 异步拷贝，并与推理重叠。
     for(int i = 0; i < files.size(); ++i){
         auto image           = cv::imread(files[i]);
         size_t image_size    = image.rows * image.cols * 3;

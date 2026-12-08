@@ -2004,6 +2004,7 @@ make yolo_depth -j64
 
 - 传入生产帧的 `cudaStream` 可与上游管线共用；`engine->stream()` 返回引擎流，便于串联/同步；
 - 输入与引擎不在同一张卡时自动 `cudaMemcpyPeerAsync`；
+- CPU 帧需要上传时，建议 `cudaMallocHost` pinned staging + 异步拷贝并与推理重叠；能拿到硬件解码器/相机的 GPU 指针（BGR/NV12）时无需上传；
 - 输出仍为 host 侧 `BoxArray`（输入侧零拷贝）。
 
 ```cpp
