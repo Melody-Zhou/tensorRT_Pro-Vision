@@ -164,6 +164,7 @@ namespace YoloGPUPtr{
 
             // 这里的 1 + MAX_IMAGE_BBOX结构是，counter + bboxes ...
             output_array_device.resize(max_batch_size, 1 + MAX_IMAGE_BBOX * NUM_BOX_ELEMENT).to_gpu();
+            output_array_device.set_stream(stream_, false);
 
             vector<Job> fetch_jobs;
             while(get_jobs_and_wait(fetch_jobs, max_batch_size)){

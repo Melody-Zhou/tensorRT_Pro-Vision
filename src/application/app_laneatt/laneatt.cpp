@@ -130,6 +130,7 @@ namespace LaneATT{
             const int MAX_IMAGE_LANE   = output->size(1);
             const int NUM_LANE_ELEMENT = output->size(2);
             output_array_device.resize(max_batch_size, 1 + MAX_IMAGE_LANE * NUM_LANE_ELEMENT).to_gpu();
+            output_array_device.set_stream(stream_, false);
 
             vector<Job> fetch_jobs;
             while(get_jobs_and_wait(fetch_jobs, max_batch_size)){

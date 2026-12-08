@@ -109,6 +109,7 @@ namespace YoloSEM{
 
             // output class map buffer, max 4K resolution, uint8_t stored as float for alignment
             output_array_device.resize(max_batch_size, max_src_area_).to_gpu();
+            output_array_device.set_stream(stream_, false);
 
             vector<Job> fetch_jobs;
             while(get_jobs_and_wait(fetch_jobs, max_batch_size)){

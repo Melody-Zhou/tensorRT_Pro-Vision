@@ -79,6 +79,7 @@ namespace DepthAnything{
 
             if(interpolation_device_ == InterpolationDevice::FastGPU){
                 output_array_device.resize(max_batch_size, max_input_width_ * max_input_height_).to_gpu();
+                output_array_device.set_stream(stream_, false);
             }
 
             vector<Job> fetch_jobs;
