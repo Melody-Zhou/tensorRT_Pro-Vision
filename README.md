@@ -3672,6 +3672,22 @@ C++ 推理任务位于 `src/application/app_h2detr`：
 - 与官方/YOLO26 对比时请统一 FP16；FP32 下 H2-DETR 相对 YOLO26s 约 2.1x；
 - 9 的静态 engine（batch=1）仅用于同条件延迟对比，本仓库 C++ 任务使用动态 batch engine。
 
+10. TensorRT 10.x 精度验证（COCO2017val）
+
+测试条件：A30 / TensorRT 10.16.1、FP32 动态 batch engine（max batch 16、2GB workspace）、COCO2017val 全量 5000 张、pycocotools bbox AP；ONNX Runtime 使用与 C++ 相同的预处理与解码协议。
+
+| 推理路径 | AP | AP50 | AP75 |
+|---|---:|---:|---:|
+| ONNX Runtime（参考） | **0.5313** | 0.7055 | 0.5757 |
+| TRT FP32，batch=1 | 0.4949 | 0.6765 | 0.5385 |
+| TRT FP32 noTF32，batch=1 | 0.4949 | 0.6763 | 0.5382 |
+| TRT FP32，batch=16 | **0.3781** | 0.5448 | 0.4094 |
+
+- ORT 参考 AP 与官方 H2-DETR-S 的 53.1 一致，说明 C++ 预处理、框解码与 COCO 评估协议正确；
+- **batch > 1 会严重掉点**：batch=16 比 batch=1 低 11.7 AP，与 D-FINE 相同的 `GridSample` 批量推理问题（H2-DETR 有 12 个 `GridSample`，均在 decoder cross-attention）；
+- **batch=1 也比 ORT 低 3.6 AP**；`--noTF32` 引擎结果完全相同，排除 TF32，说明 TensorRT 10.16 原生 `GridSample` 在 batch=1 下也不够准确；
+- 受 `InferController` 异步 batching 影响，实际 `make h2detr` 的示例结果会随 batch 组合波动（同一组图 0~5 个框，ORT 为 3~6 个）；TRT 10.x 部署前建议按上方数据评估精度，或参考 D-FINE 的 gather-bilinear 导出思路改用不含 `GridSample` 的 ONNX。
+
 </details>
 
 </details>
