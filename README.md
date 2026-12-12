@@ -3679,14 +3679,16 @@ C++ 推理任务位于 `src/application/app_h2detr`：
 | 推理路径 | AP | AP50 | AP75 |
 |---|---:|---:|---:|
 | ONNX Runtime（参考） | **0.5313** | 0.7055 | 0.5757 |
-| TRT FP32，batch=1 | 0.4949 | 0.6765 | 0.5385 |
-| TRT FP32 noTF32，batch=1 | 0.4949 | 0.6763 | 0.5382 |
-| TRT FP32，batch=16 | **0.3781** | 0.5448 | 0.4094 |
+| 原 ONNX（含 `GridSample`），TRT batch=1 | 0.4949 | 0.6765 | 0.5385 |
+| 原 ONNX（含 `GridSample`），TRT batch=1 noTF32 | 0.4949 | 0.6763 | 0.5382 |
+| 原 ONNX（含 `GridSample`），TRT batch=16 | **0.3781** | 0.5448 | 0.4094 |
+| gather ONNX（无 `GridSample`），TRT batch=1 | 0.5312 | 0.7055 | 0.5756 |
+| gather ONNX（无 `GridSample`），TRT batch=16 | **0.5312** | 0.7054 | 0.5756 |
 
 - ORT 参考 AP 与官方 H2-DETR-S 的 53.1 一致，说明 C++ 预处理、框解码与 COCO 评估协议正确；
-- **batch > 1 会严重掉点**：batch=16 比 batch=1 低 11.7 AP，与 D-FINE 相同的 `GridSample` 批量推理问题（H2-DETR 有 12 个 `GridSample`，均在 decoder cross-attention）；
-- **batch=1 也比 ORT 低 3.6 AP**；`--noTF32` 引擎结果完全相同，排除 TF32，说明 TensorRT 10.16 原生 `GridSample` 在 batch=1 下也不够准确；
-- 受 `InferController` 异步 batching 影响，实际 `make h2detr` 的示例结果会随 batch 组合波动（同一组图 0~5 个框，ORT 为 3~6 个）；TRT 10.x 部署前建议按上方数据评估精度，或参考 D-FINE 的 gather-bilinear 导出思路改用不含 `GridSample` 的 ONNX。
+- 原 ONNX 的问题：**batch=16 比 batch=1 低 11.7 AP**（与 D-FINE 相同的 `GridSample` 批量推理问题，H2-DETR 有 12 个 `GridSample`，均在 decoder cross-attention）；**batch=1 也比 ORT 低 3.6 AP**，`--noTF32` 结果相同可排除 TF32，说明 TensorRT 10.16 原生 `GridSample` 在 batch=1 下也不够准确；
+- gather-bilinear 导出版本（`h2detr_s.dynamic.merged.gather.onnx`，0 个 `GridSample`、2390 个节点，I/O 不变）：ORT 下与原 ONNX 语义等价（最大置信度差 ≤1.4e-5）；TRT batch=1/16 均为 **AP 0.5312**，与 ORT 持平且不再随 batch 退化——**TRT 10.x 部署请使用该版本**；
+- 受 `InferController` 异步 batching 影响，原 ONNX 的示例结果会随 batch 组合波动（同一组图 0~5 个框，ORT 为 3~6 个）；gather 版本无此问题。
 
 </details>
 
