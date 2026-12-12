@@ -3282,6 +3282,7 @@ make dfine -j64
 1. 前置条件
 
 - **TensorRT >= 8.6**；统一使用 opset 17：TensorRT 8.6 无法正确解析 opset 18 的 `ReduceMax/ReduceMean`（`axes` 作为输入），TRT 10.16 已验证 opset 17/18 均可正常构建。
+- **TensorRT 10.x 部署必须使用 `--gather-deform` 导出**（gather-bilinear 替代原生 `GridSample`），否则 COCO AP 会掉 3.6~11.7 个点，详见第 10 节；TensorRT 8.6 使用该版本同样正常。
 - Python 3.11、PyTorch >= 2.6.0、`onnx`、`onnxsim`、`onnxruntime`。
 - 以下流程在 **H2-DETR-S（COCO，640×640）** 上验证。
 
@@ -3303,16 +3304,18 @@ pip install onnx onnxruntime onnxsim sympy
 
 ```shell
 # 统一使用 opset 17（TRT 8.6 / 10.16 均验证）
+# TRT 10.x 必须加 --gather-deform：用 GatherElements 等价替换 GridSample
 python tools/deployment/export_onnx.py \
   -c configs/h2detr/h2detr_s.yml \
   -r h2detr_s.pth \
-  --opset 17 --no-orig-size --merge-output \
+  --opset 17 --no-orig-size --merge-output --gather-deform \
   --check --simplify \
-  -o h2detr_s.onnx
+  -o h2detr_s.dynamic.merged.gather.onnx
 ```
 
-- 本仓库 C++ 示例使用动态 batch：不加 `--static`，并先应用下方 engine 补丁；静态 batch 仅适合单图/其它部署；
-- `--no-orig-size --merge-output` 将输出合并为 `[N,300,6]`。
+- 本仓库 C++ 示例使用动态 batch：不加 `--static`，并先应用下方 engine 补丁；静态 batch 仅适合单图/其它部署（加 `--static -o h2detr_s.static.merged.gather.onnx`）；
+- `--no-orig-size --merge-output` 将输出合并为 `[N,300,6]`；
+- `--gather-deform`：导出的 ONNX 不含 `GridSample`（用 GatherElements 实现等价的 bilinear 采样），TensorRT 10.x 下 AP 与 ONNX Runtime 持平；不加该参数的版本在 TensorRT 10.x 会掉点，详见第 10 节。
 
 <details>
 <summary>导出脚本（点击展开）</summary>
@@ -3336,10 +3339,121 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..'))
 
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from engine.core import YAMLConfig
+
+
+_ORIGINAL_GRID_SAMPLE = F.grid_sample
+
+
+def _grid_sample_bilinear_manual(value, grid):
+    """Bilinear grid sample with GatherElements instead of ONNX GridSample.
+
+    Equivalent to F.grid_sample(value, grid, mode='bilinear',
+    padding_mode='zeros', align_corners=False). TensorRT 10.x's native
+    GridSample path loses accuracy (especially with batch > 1); this
+    gather-based form avoids it. The batch dim of value/grid may be
+    dynamic, so reshapes only use -1.
+    """
+    assert grid.dim() == 4, f'expected 4D grid, got {grid.dim()}D'
+    n, c, h, w = value.shape
+    hout, wout = grid.shape[1], grid.shape[2]
+
+    # align_corners=False: [-1, 1] -> pixel coordinates
+    x = ((grid[..., 0] + 1.0) * w - 1.0) * 0.5
+    y = ((grid[..., 1] + 1.0) * h - 1.0) * 0.5
+
+    x0 = torch.floor(x)
+    y0 = torch.floor(y)
+    x1 = x0 + 1.0
+    y1 = y0 + 1.0
+
+    wx1 = x - x0
+    wx0 = 1.0 - wx1
+    wy1 = y - y0
+    wy0 = 1.0 - wy1
+
+    # padding_mode='zeros': out-of-bound corners contribute zero
+    x0m = ((x0 >= 0) & (x0 <= w - 1)).to(value.dtype).unsqueeze(1)
+    x1m = ((x1 >= 0) & (x1 <= w - 1)).to(value.dtype).unsqueeze(1)
+    y0m = ((y0 >= 0) & (y0 <= h - 1)).to(value.dtype).unsqueeze(1)
+    y1m = ((y1 >= 0) & (y1 <= h - 1)).to(value.dtype).unsqueeze(1)
+
+    x0i = x0.to(torch.long).clamp(0, w - 1)
+    x1i = x1.to(torch.long).clamp(0, w - 1)
+    y0i = y0.to(torch.long).clamp(0, h - 1)
+    y1i = y1.to(torch.long).clamp(0, h - 1)
+
+    # [N, C, H, W] -> [N, C, H*W]; broadcast the index over channels
+    value_flat = value.reshape(-1, c, h * w)
+    zero = torch.zeros(c, dtype=torch.long, device=value.device).reshape(1, c, 1)
+
+    def gather(yi, xi):
+        idx = (yi * w + xi).reshape(-1, 1, hout * wout) + zero
+        out = torch.gather(value_flat, 2, idx)
+        return out.reshape(-1, c, hout, wout)
+
+    v00 = gather(y0i, x0i) * (x0m * y0m)
+    v01 = gather(y0i, x1i) * (x1m * y0m)
+    v10 = gather(y1i, x0i) * (x0m * y1m)
+    v11 = gather(y1i, x1i) * (x1m * y1m)
+
+    return (
+        v00 * (wx0 * wy0).unsqueeze(1)
+        + v01 * (wx1 * wy0).unsqueeze(1)
+        + v10 * (wx0 * wy1).unsqueeze(1)
+        + v11 * (wx1 * wy1).unsqueeze(1)
+    )
+
+
+def _onnx_grid_sample(
+    value, grid, mode='bilinear', padding_mode='zeros', align_corners=False
+):
+    """Export-only GridSample replacement; eager inference keeps F.grid_sample."""
+    if not torch.onnx.is_in_onnx_export():
+        return _ORIGINAL_GRID_SAMPLE(
+            value,
+            grid,
+            mode=mode,
+            padding_mode=padding_mode,
+            align_corners=align_corners,
+        )
+
+    assert mode == 'bilinear', mode
+    assert padding_mode == 'zeros', padding_mode
+    assert align_corners is False, align_corners
+    return _grid_sample_bilinear_manual(value, grid)
+
+
+def _sanitize_inf_initializers(onnx_file, fill=1e4):
+    """Replace inf values in float initializers with a finite sentinel."""
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(onnx_file)
+    changed = []
+    for init in model.graph.initializer:
+        if init.data_type != onnx.TensorProto.FLOAT:
+            continue
+        arr = numpy_helper.to_array(init)
+        if np.isinf(arr).any():
+            arr = np.nan_to_num(
+                arr, nan=0.0, posinf=fill, neginf=-fill
+            ).astype(np.float32)
+            init.CopyFrom(numpy_helper.from_array(arr, init.name))
+            changed.append(init.name)
+
+    if changed:
+        onnx.save(model, onnx_file)
+    return changed
+
+
+def _count_grid_sample(onnx_model):
+    return sum(1 for node in onnx_model.graph.node if node.op_type == 'GridSample')
 
 
 def main(args, ):
@@ -3379,7 +3493,8 @@ def main(args, ):
 
         def forward(self, images, orig_target_sizes=None):
             if orig_target_sizes is None:
-                # 框保持在 640x640 输入坐标系，外部再映射回原图
+                # Boxes stay in the 640x640 input coordinate system;
+                # scaling to the original image size is done outside.
                 orig_target_sizes = self.input_size.to(images.device)
             outputs = self.model(images)
             outputs = self.postprocessor(outputs, orig_target_sizes)
@@ -3418,23 +3533,40 @@ def main(args, ):
     else:
         output_names = ['labels', 'boxes', 'scores'] + (['masks'] if task == 'segmentation' else [])
 
-    torch.onnx.export(
-        model,
-        inputs,
-        output_file,
-        input_names=input_names,
-        output_names=output_names,
-        dynamic_axes=dynamic_axes,
-        opset_version=args.opset,
-        verbose=False,
-        do_constant_folding=True,
-    )
+    # Optional TensorRT 10.x workaround: replace GridSample with an
+    # equivalent gather-bilinear implementation. Eager PyTorch inference is
+    # unchanged, and the default export keeps the original GridSample graph.
+    if args.gather_deform:
+        F.grid_sample = _onnx_grid_sample
+    try:
+        torch.onnx.export(
+            model,
+            inputs,
+            output_file,
+            input_names=input_names,
+            output_names=output_names,
+            dynamic_axes=dynamic_axes,
+            opset_version=args.opset,
+            verbose=False,
+            do_constant_folding=True,
+        )
+    finally:
+        if args.gather_deform:
+            F.grid_sample = _ORIGINAL_GRID_SAMPLE
+
+    if args.gather_deform:
+        replaced = _sanitize_inf_initializers(output_file, fill=1e4)
+        if replaced:
+            print(f'Replaced inf initializers: {replaced}')
 
     if args.check:
         import onnx
         onnx_model = onnx.load(output_file)
         onnx.checker.check_model(onnx_model)
-        print('Check export onnx model done...')
+        n_grid = _count_grid_sample(onnx_model)
+        print(f'Check export onnx model done... GridSample nodes: {n_grid}')
+        if args.gather_deform:
+            assert n_grid == 0, 'GridSample was not fully replaced'
 
     if args.simplify:
         import onnx
@@ -3444,7 +3576,10 @@ def main(args, ):
         }
         onnx_model_simplify, check = onnxsim.simplify(output_file, test_input_shapes=input_shapes)
         onnx.save(onnx_model_simplify, output_file)
-        print(f'Simplify onnx model {check}...')
+        n_grid = _count_grid_sample(onnx_model_simplify)
+        print(f'Simplify onnx model {check}... GridSample nodes: {n_grid}')
+        if args.gather_deform:
+            assert n_grid == 0, 'GridSample was not fully replaced'
 
 
 if __name__ == '__main__':
@@ -3466,6 +3601,10 @@ if __name__ == '__main__':
                              '[N,300,6] (x1,y1,x2,y2,score,class).')
     parser.add_argument('--output', '-o', type=str, default=None,
                         help='Output ONNX path (default: <resume>.onnx).')
+    parser.add_argument('--gather-deform', action='store_true',
+                        help='Export deformable attention with gather-bilinear '
+                             '(no GridSample). Use for TensorRT 10.x deployments '
+                             'or if native GridSample causes AP drift.')
     args = parser.parse_args()
     main(args)
 ```
@@ -3628,7 +3767,7 @@ index 6daff6a..d9be6aa 100644
 5. 执行
 
 ```shell
-cp h2detr_s.onnx tensorRT_Pro-Vision/workspace
+cp h2detr_s.dynamic.merged.gather.onnx tensorRT_Pro-Vision/workspace/h2detr_s.onnx
 cd tensorRT_Pro-Vision
 make h2detr -j64
 ```
@@ -3653,12 +3792,13 @@ C++ 推理任务位于 `src/application/app_h2detr`：
 
 - `car.jpg`（conf 0.4）：6 个框（4 person、1 bus、1 tie），与 Python 参考一致；
 - 动态 batch 1/6 正常；
-- 同一 opset 17 ONNX 在 TensorRT 8.6.1（本机 RTX 4060）和 TensorRT 10.16.1（A30）上均构建通过；
-- 本机 RTX 4060 FP32：约 9.8 ms/图。
+- 同一 `--gather-deform` opset 17 ONNX 在 TensorRT 8.6.1（本机 RTX 4060）和 TensorRT 10.16.1（A30）上均构建通过；
+- `--gather-deform` 版本（0 个 `GridSample`）在 TensorRT 10.16.1 上 COCO AP 0.5312，与 ONNX Runtime 持平，见第 10 节；
+- 本机 RTX 4060 FP32（原 ONNX，含 GridSample）：约 9.8 ms/图。
 
 9. H2-DETR-S vs YOLO26s 延迟对比（A30 / TRT 10.16.1）
 
-测试条件：batch=1、640×640、静态 engine、GPU 空闲、`trtexec --warmUp=500 --iterations=1000 --avgRuns=100`；两个模型的构建参数和测速方式完全相同。表中 engine = GPU Compute Time，e2e = trtexec Latency。
+测试条件：batch=1、640×640、静态 engine、GPU 空闲、`trtexec --warmUp=500 --iterations=1000 --avgRuns=100`；H2-DETR-S 使用**原 ONNX（含 `GridSample`）**，两个模型的构建参数和测速方式完全相同。表中 engine = GPU Compute Time，e2e = trtexec Latency。
 
 | 精度 | H2-DETR-S engine / e2e | YOLO26s engine / e2e | H2 比 YOLO 多 | H2 / YOLO |
 |---|---:|---:|---:|---:|
@@ -3670,7 +3810,8 @@ C++ 推理任务位于 `src/application/app_h2detr`：
 - H2-DETR 对 FP32 更敏感：FP32(noTF32)/FP16 = 3.37x，YOLO26s 为 2.59x；
 - 官方 5.20 ms 是 T4 + FP16，A30 的绝对毫秒数不可直接对比；同卡、同精度下的相对差距有效；
 - 与官方/YOLO26 对比时请统一 FP16；FP32 下 H2-DETR 相对 YOLO26s 约 2.1x；
-- 9 的静态 engine（batch=1）仅用于同条件延迟对比，本仓库 C++ 任务使用动态 batch engine。
+- 该表为原 `GridSample` ONNX 的架构对比；TRT 10.x 部署应使用 gather 版本，其节点数更多，实际延迟请按部署模型复测；
+- 第 9 节的静态 engine（batch=1）仅用于同条件延迟对比，本仓库 C++ 任务使用动态 batch engine。
 
 10. TensorRT 10.x 精度验证（COCO2017val）
 
