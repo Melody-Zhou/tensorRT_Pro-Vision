@@ -113,7 +113,7 @@ cmake .. && make -j$(nproc)
 
 ## What's New
 
-- **2026/12**：新增 D-FINE、NanoDet 检测；YOLO GPU 指针输入（`yolo_gpuptr`）；并发/多线程示例（`yolo_multi_thread`）；补充 D-FINE 在 TensorRT 10.x 批量推理下的 gather-bilinear 导出说明。
+- **2026/12**：新增 D-FINE、NanoDet、H2-DETR 检测；YOLO GPU 指针输入（`yolo_gpuptr`）；并发/多线程示例（`yolo_multi_thread`）；补充 D-FINE 在 TensorRT 10.x 批量推理下的 gather-bilinear 导出说明。
 - **2026/10**：新增 **YOLO26-Depth** 单目米制深度估计，支持动态 batch、`align_corners` 后处理与 Spectral/metric 可视化。
 - **2026/6/26**：TensorRT 10.x 全面支持；移除 vendored ONNX parser 与 protobuf 依赖；修复 `getMaxBatchSize()` 警告；仓库更名为 **tensorRT_Pro-Vision**。
 
@@ -146,7 +146,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 | 类别 | 已支持模型 |
 | :--- | :--- |
-| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · NanoDet · RT-DETR · RF-DETR · D-FINE |
+| 检测 | YOLOv3 · YOLOv5 · YOLOv6 · YOLOv7 · YOLOv8 · YOLOv9 · YOLOv10 · YOLO11 · YOLOv12 · YOLOv13 · YOLO26 · NanoDet · RT-DETR · RF-DETR · D-FINE · H2-DETR |
 | 分类 | YOLOv8-Cls · YOLO11-Cls · YOLO26-Cls |
 | 分割 | YOLOv8-Seg · YOLO11-Seg · YOLO26-Seg · YOLO26-Sem |
 | 姿态 | YOLOv8-Pose · YOLO11-Pose · YOLO26-Pose · RTMO |
@@ -159,7 +159,7 @@ ONNX 测试模型包：[Baidu Drive](https://pan.baidu.com/s/1MbPYzUEkONsjCPOudi
 
 **任务文档**：按模型系列分组，点击系列标题展开；每个模型仍可单独折叠。
 
-[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [GPU 指针输入](#docs-yolo-gpuptr) · [并发与多线程](#docs-concurrency) · [NanoDet](#docs-nanodet) · [DETR](#docs-detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
+[YOLO 经典](#docs-yolo-classic) · [YOLOv8](#docs-yolov8) · [YOLOv9–v11](#docs-yolo9-11) · [YOLOv12/v13](#docs-yolo12-13) · [YOLO26](#docs-yolo26) · [GPU 指针输入](#docs-yolo-gpuptr) · [并发与多线程](#docs-concurrency) · [NanoDet](#docs-nanodet) · [DETR](#docs-detr) · [H2-DETR](#docs-h2detr) · [深度估计](#docs-depth) · [OCR](#docs-ocr) · [车道线](#docs-lane) · [姿态与跟踪](#docs-pose-track) · [自定义插件](#docs-plugins)
 
 <a id="docs-yolo-classic" name="docs-yolo-classic"></a>
 
@@ -2493,7 +2493,7 @@ make nanodet -j64
 <a id="docs-detr" name="docs-detr"></a>
 
 <details>
-<summary><b>DETR 系列</b> · RT-DETR / RF-DETR / D-FINE</summary>
+<summary><b>DETR 系列</b> · RT-DETR / RF-DETR / D-FINE / H2-DETR</summary>
 
 <details>
 <summary>RT-DETR支持</summary>
@@ -3271,6 +3271,406 @@ make dfine -j64
 - 远程 COCO2017val 全量 5000 张（FP32）：TRT 8.6.1 默认 GridSample AP **0.5073**（与 PyTorch 持平）；TRT 10.16.1 strongly-typed 原始 ONNX **0.4722**，改用 `--gather-deform` 后 **0.5051**；
 - 本地 RTX 4060 FP32：默认约 5.44–5.47 ms/图，gather 约 5.71 ms/图；
 - 本地 A30 / TRT 10.16.1 批量推理（6 图，对比 ONNX Runtime）：原始 GridSample ONNX 最大置信度偏差 0.54、`zgjr` 检出框 17 → 5；gather ONNX 在 batch=6/16 下最大偏差 ≤0.013，检出框数与 ORT 一致；gather FP16（batch=6）最大偏差 ≤0.033，约 1.86 ms/图；默认 engine 在 `car.jpg` 上输出 10 框。
+
+</details>
+
+<a id="docs-h2detr" name="docs-h2detr"></a>
+
+<details>
+<summary>H2-DETR支持</summary>
+
+1. 前置条件
+
+- **TensorRT >= 8.6**；统一使用 opset 17：TensorRT 8.6 无法正确解析 opset 18 的 `ReduceMax/ReduceMean`（`axes` 作为输入），TRT 10.16 已验证 opset 17/18 均可正常构建。
+- Python 3.11、PyTorch >= 2.6.0、`onnx`、`onnxsim`、`onnxruntime`。
+- 以下流程在 **H2-DETR-S（COCO，640×640）** 上验证。
+
+2. 下载与安装
+
+```shell
+git clone https://github.com/Intellindust-AI-Lab/H2-DETR.git
+cd H2-DETR
+wget https://github.com/capsule2077/H2-DETR/releases/download/v1/h2detr_s.pth
+
+conda create -n h2detr python=3.11 -y
+conda activate h2detr
+pip install torch==2.6.0 torchvision==0.21.0
+pip install -r requirements.txt
+pip install onnx onnxruntime onnxsim sympy
+```
+
+3. 导出 ONNX
+
+```shell
+# 统一使用 opset 17（TRT 8.6 / 10.16 均验证）
+python tools/deployment/export_onnx.py \
+  -c configs/h2detr/h2detr_s.yml \
+  -r h2detr_s.pth \
+  --opset 17 --no-orig-size --merge-output \
+  --check --simplify \
+  -o h2detr_s.onnx
+```
+
+- 本仓库 C++ 示例使用动态 batch：不加 `--static`，并先应用下方 engine 补丁；静态 batch 仅适合单图/其它部署；
+- `--no-orig-size --merge-output` 将输出合并为 `[N,300,6]`。
+
+<details>
+<summary>导出脚本（点击展开）</summary>
+
+```python
+"""
+H2-DETR: Hierarchical Hybrid Vision Transformer for Real-Time Object Detection
+Copyright (c) 2026 The H2-DETR Authors. All Rights Reserved.
+---------------------------------------------------------------------------------
+Modified from Edgecrafter (https://github.com/Intellindust-AI-Lab/EdgeCrafter)
+---------------------------------------------------------------------------------
+D-FINE: Redefine Regression Task of DETRs as Fine-grained Distribution Refinement
+Copyright (c) 2024 The D-FINE Authors. All Rights Reserved.
+---------------------------------------------------------------------------------
+Modified from RT-DETR (https://github.com/lyuwenyu/RT-DETR)
+Copyright (c) 2023 lyuwenyu. All Rights Reserved.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..'))
+
+import torch
+import torch.nn as nn
+
+from engine.core import YAMLConfig
+
+
+def main(args, ):
+    """main
+    """
+    cfg = YAMLConfig(args.config, resume=args.resume)
+
+    task = cfg.yaml_cfg['task']
+
+    if args.resume:
+        cfg.yaml_cfg['HierarchicalHybridViTAdapter']['skip_load_backbone'] = True
+        checkpoint = torch.load(args.resume, map_location='cpu')
+        if 'ema' in checkpoint:
+            state = checkpoint['ema']['module']
+        else:
+            state = checkpoint['model']
+
+        # NOTE load train mode state -> convert to deploy mode
+        cfg.model.load_state_dict(state)
+
+    else:
+        # raise AttributeError('Only support resume to load model.state_dict by now.')
+        print('not load model.state_dict, use default init state dict...')
+
+    img_size = cfg.yaml_cfg["eval_spatial_size"]
+    if args.merge_output and task != 'detection':
+        raise ValueError('--merge-output is only supported for detection models')
+
+    class Model(nn.Module):
+        def __init__(self, ) -> None:
+            super().__init__()
+            self.model = cfg.model.deploy()
+            self.postprocessor = cfg.postprocessor.deploy()
+            self.input_size = torch.tensor(
+                [[img_size[1], img_size[0]]], dtype=torch.int64
+            )
+
+        def forward(self, images, orig_target_sizes=None):
+            if orig_target_sizes is None:
+                # 框保持在 640x640 输入坐标系，外部再映射回原图
+                orig_target_sizes = self.input_size.to(images.device)
+            outputs = self.model(images)
+            outputs = self.postprocessor(outputs, orig_target_sizes)
+            if args.merge_output:
+                labels, boxes, scores = outputs
+                outputs = torch.cat(
+                    [boxes, scores.unsqueeze(-1), labels.to(boxes.dtype).unsqueeze(-1)],
+                    dim=-1,
+                )
+            return outputs
+
+    model = Model()
+
+    data = torch.rand(1, 3, *img_size)
+    if args.no_orig_size:
+        inputs = (data, )
+        input_names = ['images']
+    else:
+        size = torch.tensor([img_size])
+        inputs = (data, size)
+        input_names = ['images', 'orig_target_sizes']
+    _ = model(*inputs)
+
+    if args.static:
+        dynamic_axes = None
+    else:
+        dynamic_axes = {'images': {0: 'N'}}
+        if not args.no_orig_size:
+            dynamic_axes['orig_target_sizes'] = {0: 'N'}
+        if args.merge_output:
+            dynamic_axes['output'] = {0: 'N'}
+
+    output_file = args.output or (args.resume.replace('.pth', '.onnx') if args.resume else 'model.onnx')
+    if args.merge_output:
+        output_names = ['output']
+    else:
+        output_names = ['labels', 'boxes', 'scores'] + (['masks'] if task == 'segmentation' else [])
+
+    torch.onnx.export(
+        model,
+        inputs,
+        output_file,
+        input_names=input_names,
+        output_names=output_names,
+        dynamic_axes=dynamic_axes,
+        opset_version=args.opset,
+        verbose=False,
+        do_constant_folding=True,
+    )
+
+    if args.check:
+        import onnx
+        onnx_model = onnx.load(output_file)
+        onnx.checker.check_model(onnx_model)
+        print('Check export onnx model done...')
+
+    if args.simplify:
+        import onnx
+        import onnxsim
+        input_shapes = {
+            name: list(tensor.shape) for name, tensor in zip(input_names, inputs)
+        }
+        onnx_model_simplify, check = onnxsim.simplify(output_file, test_input_shapes=input_shapes)
+        onnx.save(onnx_model_simplify, output_file)
+        print(f'Simplify onnx model {check}...')
+
+
+if __name__ == '__main__':
+
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', '-c', default='configs/h2detr/h2detr_m.yml', type=str, )
+    parser.add_argument('--resume', '-r', type=str, )
+    parser.add_argument('--opset', type=int, default=17,)
+    parser.add_argument('--check',  action='store_true')
+    parser.add_argument('--simplify',  action='store_true')
+    parser.add_argument('--static', action='store_true',
+                        help='Export with static batch size 1 (no dynamic axes).')
+    parser.add_argument('--no-orig-size', action='store_true',
+                        help='Drop the orig_target_sizes input and keep boxes in '
+                             'the 640x640 input coordinate system.')
+    parser.add_argument('--merge-output', action='store_true',
+                        help='Merge labels/boxes/scores into a single output '
+                             '[N,300,6] (x1,y1,x2,y2,score,class).')
+    parser.add_argument('--output', '-o', type=str, default=None,
+                        help='Output ONNX path (default: <resume>.onnx).')
+    args = parser.parse_args()
+    main(args)
+```
+
+</details>
+
+<details>
+<summary>动态 batch 补丁（点击展开）</summary>
+
+```diff
+diff --git a/engine/h2detr/backbone.py b/engine/h2detr/backbone.py
+index 3b4011e..4ee62bc 100644
+--- a/engine/h2detr/backbone.py
++++ b/engine/h2detr/backbone.py
+@@ -343,7 +343,9 @@ class Attention(nn.Module):
+     def forward(self, x, rope_sincos=None):
+-        B, N, C = x.shape
++        # Keep batch as -1, but freeze the static seq/channel dims with int()
++        # so ONNX export does not need Shape/Gather machinery for them.
++        N, C = int(x.shape[1]), int(x.shape[2])
+         # qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+         # q, k, v = qkv.unbind(0)
+-
+-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads) # .permute(2, 0, 3, 1, 4)
++
++        qkv = self.qkv(x).reshape(-1, N, 3, self.num_heads, C // self.num_heads) # .permute(2, 0, 3, 1, 4)
+         # q, k, v = qkv.unbind(2)
+@@ -363,6 +365,6 @@ class Attention(nn.Module):
+
+-        x = torch.nn.functional.scaled_dot_product_attention(q, k, v,
++        x = torch.nn.functional.scaled_dot_product_attention(q, k, v,
+                                                              dropout_p=self.attn_drop if self.training else 0.0,
+                                                              )
+-        x = x.transpose(1, 2).reshape([B, N, C])
++        x = x.transpose(1, 2).reshape(-1, N, C)
+         x = self.proj(x)
+@@ -491,5 +493,5 @@ class HierarchicalHybridVisionTransformer(nn.Module):
+     ) -> torch.Tensor:
+-        b, c, h, w = x.shape
+-        x_tokens = x.flatten(2).transpose(1, 2)
+-        register_token = stage_token.expand(b, -1, -1)
++        c, h, w = int(x.shape[1]), int(x.shape[2]), int(x.shape[3])
++        x_tokens = x.reshape(-1, c, h * w).transpose(1, 2)
++        register_token = stage_token.expand(x_tokens.shape[0], -1, -1)
+         x_tokens = torch.cat((register_token, x_tokens), dim=1)
+@@ -501,3 +503,3 @@ class HierarchicalHybridVisionTransformer(nn.Module):
+         x_tokens = x_tokens[:, 1:]
+-        return x_tokens.transpose(1, 2).reshape(b, c, h, w).contiguous()
++        return x_tokens.transpose(1, 2).reshape(-1, c, h, w).contiguous()
+
+diff --git a/engine/h2detr/decoder.py b/engine/h2detr/decoder.py
+index 16e5b79..cf68a9b 100644
+--- a/engine/h2detr/decoder.py
++++ b/engine/h2detr/decoder.py
+@@ -82,6 +82,6 @@ class Integral(nn.Module):
+     def forward(self, x, project):
+-        shape = x.shape
++        L = int(x.shape[1])
+         x = F.softmax(x.reshape(-1, self.reg_max + 1), dim=1)
+         x = F.linear(x, project.to(x.device)).reshape(-1, 4)
+-        return x.reshape(list(shape[:-1]) + [-1])
++        return x.reshape(-1, L, 4)
+
+@@ -98,7 +98,7 @@ class LQE(nn.Module):
+     def forward(self, scores, pred_corners):
+-        B, L, _ = pred_corners.size()
+-        prob = F.softmax(pred_corners.reshape(B, L, 4, self.reg_max+1), dim=-1)
++        L = int(pred_corners.size(1))
++        prob = F.softmax(pred_corners.reshape(-1, L, 4, self.reg_max+1), dim=-1)
+         prob_topk, _ = prob.topk(self.k, dim=-1)
+         stat = torch.cat([prob_topk, prob_topk.mean(dim=-1, keepdim=True)], dim=-1)
+-        quality_score = self.reg_conf(stat.reshape(B, L, -1))
++        quality_score = self.reg_conf(stat.reshape(-1, L, 4 * (self.k + 1)))
+         return scores + quality_score
+@@ -183,8 +183,8 @@ class MSDeformableAttention(nn.Module):
+         """
+-        bs, Len_q = query.shape[:2]
++        Len_q = int(query.shape[1])
+
+         sampling_offsets: torch.Tensor = self.sampling_offsets(query)
+-        sampling_offsets = sampling_offsets.reshape(bs, Len_q, self.num_heads, sum(self.num_points_list), 2)
++        sampling_offsets = sampling_offsets.reshape(-1, Len_q, self.num_heads, sum(self.num_points_list), 2)
+
+-        attention_weights = self.attention_weights(query).reshape(bs, Len_q, self.num_heads, sum(self.num_points_list))
++        attention_weights = self.attention_weights(query).reshape(-1, Len_q, self.num_heads, sum(self.num_points_list))
+         attention_weights = F.softmax(attention_weights, dim=-1)
+@@ -194,3 +194,3 @@ class MSDeformableAttention(nn.Module):
+             offset_normalizer = offset_normalizer.flip([1]).reshape(1, 1, 1, self.num_levels, 1, 2)
+-            sampling_locations = reference_points.reshape(bs, Len_q, 1, self.num_levels, 1, 2) + sampling_offsets / offset_normalizer
++            sampling_locations = reference_points.reshape(-1, Len_q, 1, self.num_levels, 1, 2) + sampling_offsets / offset_normalizer
+         elif reference_points.shape[-1] == 4:
+@@ -317,3 +317,5 @@ class TransformerDecoder(nn.Module):
+             value = value * memory_mask.to(value.dtype).unsqueeze(-1)
+-        value = value.reshape(value.shape[0], value.shape[1], self.num_head, -1)
++        value = value.reshape(
++            -1, int(value.shape[1]), self.num_head, int(value.shape[-1]) // self.num_head
++        )
+         split_shape = [h * w for h, w in memory_spatial_shapes]
+@@ -611,5 +613,7 @@ class H2DETRTransformer(nn.Module):
+         for i, feat in enumerate(proj_feats):
+-            _, _, h, w = feat.shape
+-            # [b, c, h, w] -> [b, h*w, c]
+-            feat_flatten.append(feat.flatten(2).permute(0, 2, 1))
++            _, c, h, w = feat.shape
++            # [b, c, h, w] -> [b, h*w, c] without dynamic Shape for flatten()
++            feat_flatten.append(
++                feat.reshape(-1, int(c), int(h) * int(w)).permute(0, 2, 1)
++            )
+             # [num_levels, 2]
+@@ -661,4 +665,2 @@ class H2DETRTransformer(nn.Module):
+             valid_mask = self.valid_mask
+-        if memory.shape[0] > 1:
+-            anchors = anchors.repeat(memory.shape[0], 1, 1)
+
+@@ -707,4 +709,12 @@ class H2DETRTransformer(nn.Module):
+
+-        topk_anchors = outputs_anchors_unact.gather(dim=1, \
+-            index=topk_ind.unsqueeze(-1).repeat(1, 1, outputs_anchors_unact.shape[-1]))
++        if outputs_anchors_unact.shape[0] == 1:
++            # Anchors are shared across the batch. index_select avoids
++            # expanding them to [N, L, 4] and keeps the batch dim dynamic.
++            anchors_2d = outputs_anchors_unact.reshape(-1, outputs_anchors_unact.shape[-1])
++            topk_anchors = anchors_2d.index_select(
++                0, topk_ind.reshape(-1)
++            ).reshape(-1, topk, anchors_2d.shape[-1])
++        else:
++            topk_anchors = outputs_anchors_unact.gather(dim=1, \
++                index=topk_ind.unsqueeze(-1).repeat(1, 1, outputs_anchors_unact.shape[-1]))
+
+diff --git a/engine/h2detr/utils.py b/engine/h2detr/utils.py
+index 6daff6a..d9be6aa 100644
+--- a/engine/h2detr/utils.py
++++ b/engine/h2detr/utils.py
+@@ -117,3 +117,3 @@ def deformable_attention_core_func_v2(\
+     for level, (h, w) in enumerate(value_spatial_shapes):
+-        value_l = value[level].reshape(bs * n_head, c, h, w)
++        value_l = value[level].reshape(-1, c, h, w)
+         sampling_grid_l: torch.Tensor = sampling_locations_list[level]
+@@ -143,5 +143,5 @@ def deformable_attention_core_func_v2(\
+
+-    attn_weights = attention_weights.permute(0, 2, 1, 3).reshape(bs * n_head, 1, Len_q, sum(num_points_list))
++    attn_weights = attention_weights.permute(0, 2, 1, 3).reshape(-1, 1, Len_q, sum(num_points_list))
+     weighted_sample_locs = torch.concat(sampling_value_list, dim=-1) * attn_weights
+-    output = weighted_sample_locs.sum(-1).reshape(bs, n_head * c, Len_q)
++    output = weighted_sample_locs.sum(-1).reshape(-1, n_head * c, Len_q)
+```
+
+</details>
+
+4. 模型 I/O
+
+| 名称 | 类型 | 形状 | 说明 |
+|---|---|---|---|
+| `images` | float32 | `[N, 3, 640, 640]` | RGB、`/255`、ImageNet mean/std，拉伸 resize |
+| `output` | float32 | `[N, 300, 6]` | `x1, y1, x2, y2, score, class` |
+
+- 坐标为 640×640 输入图坐标系；ONNX 内已完成 sigmoid + top-300，按 score 降序；
+- 无 NMS、无图内阈值过滤；class 为 0–79。
+
+5. 执行
+
+```shell
+cp h2detr_s.onnx tensorRT_Pro-Vision/workspace
+cd tensorRT_Pro-Vision
+make h2detr -j64
+```
+
+首次运行会自动由 `h2detr_s.onnx` 构建 `workspace/h2detr_s.FP32.trtmodel`（max batch 16，2GB workspace），结果保存到 `workspace/h2detr_s_H2-DETR_FP32_result/`。默认 FP32；如需 FP16，可取消 `src/application/app_h2detr.cpp` 中 `TRT::Mode::FP16` 的注释（需删除旧引擎重新生成）。
+
+> 替换 ONNX 后请删除旧 engine，确保重新构建。
+
+6. 前后处理
+
+- 预处理：拉伸 resize 640×640（无 letterbox）→ RGB → `/255` → ImageNet mean/std（`[0.485,0.456,0.406]` / `[0.229,0.224,0.225]`）→ CHW；
+- 后处理：`score >= conf`（默认 0.4）→ `x *= W/640`、`y *= H/640` → clip 到图像边界 → 丢弃 `x2<=x1` 或 `y2<=y1` 的框；无 NMS。
+
+7. 实现说明
+
+C++ 推理任务位于 `src/application/app_h2detr`：
+- 预处理同 D-FINE（拉伸 resize），归一化改为 ImageNet mean/std；
+- 后处理参照 D-FINE 的 NMS-free decode kernel，增加非法框过滤；
+- 默认 FP32、max batch 16；H2-DETR backbone 构建需要 >1GB workspace，入口使用 2GB。
+
+8. 验证
+
+- `car.jpg`（conf 0.4）：6 个框（4 person、1 bus、1 tie），与 Python 参考一致；
+- 动态 batch 1/6 正常；
+- 同一 opset 17 ONNX 在 TensorRT 8.6.1（本机 RTX 4060）和 TensorRT 10.16.1（A30）上均构建通过；
+- 本机 RTX 4060 FP32：约 9.8 ms/图。
+
+9. H2-DETR-S vs YOLO26s 延迟对比（A30 / TRT 10.16.1）
+
+测试条件：batch=1、640×640、静态 engine、GPU 空闲、`trtexec --warmUp=500 --iterations=1000 --avgRuns=100`；两个模型的构建参数和测速方式完全相同。表中 engine = GPU Compute Time，e2e = trtexec Latency。
+
+| 精度 | H2-DETR-S engine / e2e | YOLO26s engine / e2e | H2 比 YOLO 多 | H2 / YOLO |
+|---|---:|---:|---:|---:|
+| **FP16** | **2.73 / 3.20 ms** | **1.69 / 2.12 ms** | **+1.04 / +1.08 ms** | **1.62x / 1.51x** |
+| FP32 + TF32 | 5.62 / 6.11 ms | 2.61 / 3.03 ms | +3.01 / +3.08 ms | 2.16x / 2.02x |
+| FP32 + noTF32 | 9.21 / 9.67 ms | 4.37 / 4.80 ms | +4.84 / +4.87 ms | 2.11x / 2.02x |
+
+- FP16 下 H2-DETR-S 比 YOLO26s 慢约 1.0 ms（engine），与官方 teaser 的 1~2 ms 差距一致；
+- H2-DETR 对 FP32 更敏感：FP32(noTF32)/FP16 = 3.37x，YOLO26s 为 2.59x；
+- 官方 5.20 ms 是 T4 + FP16，A30 的绝对毫秒数不可直接对比；同卡、同精度下的相对差距有效；
+- 与官方/YOLO26 对比时请统一 FP16；FP32 下 H2-DETR 相对 YOLO26s 约 2.1x；
+- 9 的静态 engine（batch=1）仅用于同条件延迟对比，本仓库 C++ 任务使用动态 batch engine。
 
 </details>
 

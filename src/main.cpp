@@ -14,6 +14,7 @@ int app_rtdetr();
 int app_rfdetr();
 int app_dfine();
 int app_nanodet();
+int app_h2detr();
 int app_yolo_gpuptr();
 int app_yolo_multi_thread();
 int app_rtmo();
@@ -53,6 +54,8 @@ int main(int argc, char** argv){
         app_dfine();
     }else if(strcmp(method, "nanodet") == 0){
         app_nanodet();
+    }else if(strcmp(method, "h2detr") == 0){
+        app_h2detr();
     }else if(strcmp(method, "yolo_gpuptr") == 0){
         app_yolo_gpuptr();
     }else if(strcmp(method, "yolo_multi_thread") == 0){
@@ -79,7 +82,7 @@ int main(int argc, char** argv){
         printf("Unknow method: %s\n", method);
         printf(
             "Help: \n"
-            "    ./pro method[yolo、yolo_gpuptr、yolo_multi_thread、yolo_cls、yolo_seg、yolo_sem、yolo_depth、yolo_pose、rtdetr、rfdetr、dfine、nanodet、test_yolo_map]\n"
+            "    ./pro method[yolo、yolo_gpuptr、yolo_multi_thread、yolo_cls、yolo_seg、yolo_sem、yolo_depth、yolo_pose、rtdetr、rfdetr、dfine、nanodet、h2detr、test_yolo_map]\n"
             "\n"
             "    ./pro yolo\n"
             "    ./pro yolo_cls\n"

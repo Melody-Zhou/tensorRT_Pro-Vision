@@ -150,6 +150,9 @@ dfine : workspace/pro
 nanodet : workspace/pro
 	@cd workspace && ./pro nanodet
 
+h2detr : workspace/pro
+	@cd workspace && ./pro h2detr
+
 rtmo : workspace/pro
 	@cd workspace && ./pro rtmo
 
